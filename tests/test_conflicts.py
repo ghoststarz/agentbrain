@@ -310,13 +310,21 @@ def _load_hermes_provider_module() -> Any:
     return mod
 
 
-def test_hermes_provider_notices_gateway_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hermes_provider_receipts_gateway_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """后台复盘回执：界面提示优先、取不到网关时退化为上下文注入，且 ack 后不再重复。
+
+    这条用例原先断言的是 `notices`（conflict/severe 同步通知）字段与 `/v1/notices/ack`，
+    而 provider 早已改为 `review_receipts` + `/v1/review/receipts/ack`（回执文案只留
+    「长期记忆已写 / 记忆no_change / 失败原因」）。断言跟着产品语义一起换到新通道，
+    判据不变：能发布就不进上下文、进不了界面才注入、ack 过的不再下发。
+    """
     mod = _load_hermes_provider_module()
     provider = mod.ObsidianBrokerMemoryProvider()
 
     # 1) 网关可用时走 _publish_review_notice 后 ack，不注入上下文
     published_msgs: list[tuple[str, str]] = []
     acked_payloads: list[dict[str, Any]] = []
+    pending: list[dict[str, Any]] = [{"id": 11, "job_type": "nightly", "outcome": "applied"}]
     monkeypatch.setattr(
         mod,
         "_publish_review_notice",
@@ -325,14 +333,12 @@ def test_hermes_provider_notices_gateway_and_fallback(monkeypatch: pytest.Monkey
 
     def fake_http_gateway(method: str, path: str, payload: dict[str, Any] | None = None, *, timeout: float = 1.5) -> dict[str, Any]:
         if path == "/v1/search":
-            return {
-                "hits": [],
-                "revision": 2,
-                "notices": [{"id": "n1", "kind": "conflict", "text": "同步冲突已自动裁决 1 个文件"}],
-            }
-        if path == "/v1/notices/ack":
+            return {"hits": [], "revision": 2, "review_receipts": list(pending)}
+        if path == "/v1/review/receipts/ack":
             acked_payloads.append(dict(payload or {}))
-            return {"ok": True, "acked": 1}
+            acked_ids = set((payload or {}).get("receipt_ids") or [])
+            pending[:] = [r for r in pending if r.get("id") not in acked_ids]
+            return {"ok": True, "acked": len(acked_ids)}
         return {}
 
     monkeypatch.setattr(provider, "_http_json", fake_http_gateway)
@@ -340,32 +346,27 @@ def test_hermes_provider_notices_gateway_and_fallback(monkeypatch: pytest.Monkey
     assert out1 == ""
     assert len(published_msgs) == 1
     assert published_msgs[0][0] == "sess-gw"
-    assert "同步冲突已自动裁决" in published_msgs[0][1]
-    assert acked_payloads == [{"ids": ["n1"]}]
+    assert "长期记忆已写" in published_msgs[0][1]
+    # 只 ack 一次：已随界面提示 ack 过的回执不再补发一遍
+    assert acked_payloads == [{"session_id": "sess-gw", "receipt_ids": [11]}]
 
-    # 2) 取不到网关时退化为上下文注入并 ack，且同 id 不重复注入
+    # 2) 取不到网关时退化为上下文注入并 ack
     monkeypatch.setattr(mod, "_publish_review_notice", lambda sid, text: False)
     acked_payloads.clear()
-
-    def fake_http_fallback(method: str, path: str, payload: dict[str, Any] | None = None, *, timeout: float = 1.5) -> dict[str, Any]:
-        if path == "/v1/search":
-            return {
-                "hits": [],
-                "revision": 3,
-                "notices": [{"id": "n2", "kind": "severe", "text": "同步冲突需处理：1 个文件未解决"}],
-            }
-        if path == "/v1/notices/ack":
-            acked_payloads.append(dict(payload or {}))
-            return {"ok": True, "acked": 1}
-        return {}
-
-    monkeypatch.setattr(provider, "_http_json", fake_http_fallback)
+    pending[:] = [
+        {
+            "id": 12,
+            "job_type": "nightly",
+            "outcome": "failed",
+            "error_summary": "nightly_missing_diary:both",
+        }
+    ]
     out2 = provider.prefetch("再问一次", session_id="sess-nogw")
-    assert "[SYNC_NOTICE]" in out2
-    assert "同步冲突需处理" in out2
-    assert acked_payloads == [{"ids": ["n2"]}]
+    assert "[PREVIOUS_REVIEW_RESULT]" in out2
+    assert "失败" in out2
+    assert acked_payloads == [{"session_id": "sess-nogw", "receipt_ids": [12]}]
 
-    # 即使服务端再次返回同 id，本地去重也不重复注入
+    # ack 之后服务端不再下发同一条回执，本地也就不再重复注入
     out3 = provider.prefetch("第三次", session_id="sess-nogw")
     assert out3 == ""
 

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import logging
 import os
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -352,6 +354,9 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
         self._proactive_max_payload_chars: int = _DEFAULT_MAX_PAYLOAD_CHARS
         self._outbox_lock = threading.Lock()
         self._session_turn_seq: dict[str, int] = {}
+        # session -> (内容摘要, 首次告警时间戳)：同一条超大系统通知反复出现时只告警一次，
+        # 避免轮询式会话把生产日志刷满（实测一天 6–26 条同样的 WARNING）。
+        self._oversized_notice_seen: dict[str, tuple[str, float]] = {}
         self._closed: bool = False
 
     @property
@@ -546,6 +551,7 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
 
             hits = res.get("hits") or []
             receipt_lines, receipt_ids = _format_review_receipts(res.get("review_receipts"))
+            acked_ids: list[int] = []
             if receipt_lines and effective_session_id:
                 # 优先走界面提示（review.summary）：不占模型上下文、不占模型输出。
                 published_ids: list[int] = []
@@ -560,6 +566,7 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                         )
                 receipt_lines = fallback_lines
                 if published_ids:
+                    acked_ids.extend(published_ids)
                     try:
                         self._http_json(
                             "POST",
@@ -569,12 +576,17 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                         )
                     except Exception as ack_exc:
                         self._logger.warning("review receipts ack failed: %s", ack_exc)
-            if receipt_ids and effective_session_id:
+            # 只补 ack 本轮还没确认过的回执：已经在上面随「界面提示」ack 过的不要再发一遍，
+            # 否则每轮多发一次往返，而且测试里看到的 ack 序列会变成两条。
+            remaining_receipt_ids = [
+                rid for rid in receipt_ids if rid not in set(acked_ids)
+            ]
+            if remaining_receipt_ids and effective_session_id:
                 try:
                     self._http_json(
                         "POST",
                         "/v1/review/receipts/ack",
-                        {"session_id": effective_session_id, "receipt_ids": receipt_ids},
+                        {"session_id": effective_session_id, "receipt_ids": remaining_receipt_ids},
                         timeout=0.5,
                     )
                 except Exception as ack_exc:
@@ -707,6 +719,21 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
             tmp.write_text(("\n".join(remaining) + "\n") if remaining else "", encoding="utf-8")
             os.replace(tmp, outbox)
 
+    def _prune_oversized_notice_seen(self) -> None:
+        """限制超大通知去重字典的规模：超过 64 个会话时先丢 24 小时前的，再按时间取最新。"""
+        if len(self._oversized_notice_seen) <= 64:
+            return
+        cutoff = time.time() - 86_400
+        kept = {
+            sid: item
+            for sid, item in self._oversized_notice_seen.items()
+            if item[1] >= cutoff
+        }
+        if len(kept) > 64:
+            newest = sorted(kept.items(), key=lambda kv: kv[1][1], reverse=True)[:64]
+            kept = dict(newest)
+        self._oversized_notice_seen = kept
+
     def _derive_turn_event_id(
         self,
         session_id: str,
@@ -751,12 +778,29 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                         or classify_user_turn(content_text) == "system_notice"
                     )
                     if is_system_notice and len(content_text) > self._proactive_max_payload_chars:
-                        self._logger.warning(
-                            "skip oversized system_notice turn (%d > %d chars): session=%s",
-                            len(content_text),
-                            self._proactive_max_payload_chars,
-                            eff_session,
-                        )
+                        # 超大系统通知（后台任务回灌、工具输出回执等）本来就不该进记忆：
+                        # 它会让夜间复盘把预算花在噪声上。这里只做丢弃 + 去重告警。
+                        digest = hashlib.sha1(
+                            content_text.encode("utf-8", "ignore")
+                        ).hexdigest()[:16]
+                        prev = self._oversized_notice_seen.get(eff_session)
+                        if prev is not None and prev[0] == digest:
+                            self._logger.debug(
+                                "skip repeated oversized system_notice turn (%d chars): session=%s digest=%s",
+                                len(content_text),
+                                eff_session,
+                                digest,
+                            )
+                        else:
+                            self._logger.warning(
+                                "skip oversized system_notice turn (%d > %d chars): session=%s digest=%s",
+                                len(content_text),
+                                self._proactive_max_payload_chars,
+                                eff_session,
+                                digest,
+                            )
+                            self._oversized_notice_seen[eff_session] = (digest, time.time())
+                            self._prune_oversized_notice_seen()
                     else:
                         ev_id = self._derive_turn_event_id(eff_session, messages)
                         ev_payload = {
