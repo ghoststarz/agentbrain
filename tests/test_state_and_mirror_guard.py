@@ -262,6 +262,8 @@ def test_prompt_assets_cover_fact_pages_and_state_slots() -> None:
     for token in ("`工作`", "`日常`", "`创意`", "merge_into", "状态.现在", "状态.这几天"):
         assert token in sys_text
     assert "新开一本" in sys_text
+    # entity 只收人与设备：工具链必须落 fact 小节或 decision（实测 nightly 曾为 winui 建 entity 页）
+    assert "工具链" in sys_text and "不进 entity" in sys_text
     assert "no_change" not in sys_text
     for nt in ('"fact"', '"decision"', '"entity"', '"state"'):
         assert nt in sys_text

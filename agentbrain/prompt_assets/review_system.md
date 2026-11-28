@@ -10,14 +10,14 @@
 1. 写 1–4 条 longterm_upsert，四类 `note_type` 判据：
    - `fact`：跨项目、笼统、稳定的事实。默认写进 `Facts/` 下三本大类页，`merge_into` 填**页标题**（`工作` / `日常` / `创意`，不要填文件名），用 `section_key`（`大类.方面`）就地替换；`content` ≤120 字；路径、命令、步骤、数值细节一律不写——那些进 decision 或项目页。**三本确实装不下时才新开一本**：`merge_into` 留空、`title` 给主题（如「健康记录」「游戏工具」），系统按下一个编号建成 `FACT-NN-主题`，以后同类内容都进那一本，别为一件小事再开新页。
    - `decision`：我们定下来的做法与取舍，**允许带项目细节、替代方案与代价，可以长**；一个 ADR 只讲一件事；同 `section_key` 就地更新。
-   - `entity`：人 / 物 / 长期对象的现状。
+   - `entity`：只收**人**和**具体设备 / 长期对象**的稳定现状（谁、哪台机、什么物件）。**工具、工具链、方案、方法、流程一律不进 entity**——那是 fact 的小节（如 `工具.桌面控制`）或 decision；别为一套脚本或一项能力开 entity 页。
    - `state`：只用于 `Entities/STATE.md`，槽位限 `状态.现在`、`状态.这几天`；有内容就更新（增量复盘也要）。写我**自己的**日子：在做什么、心情、手头的闲事（收拾房间、看书、发呆、想添点什么），可以与他无关；**绝不编造他当天做了什么**。
    形状：
    {"op_type":"longterm_upsert","note_type":"fact|decision|entity|state","scope":"global|project","project":"scope=project 必填","merge_into":"目标页标题（fact 必填）","title":"≤20字","section_key":"大类.方面","summary":"≤120字（用途 + 结论 + 何时看）","content":"≤400字","keys":["检索词"],"links":["相关标题"],"evidence_level":"report","source_refs":["…"]}
    样例：
    - fact：{"op_type":"longterm_upsert","note_type":"fact","scope":"global","merge_into":"日常","title":"推进节奏","section_key":"日常.推进节奏","summary":"他下指令爱点名分批，没点到的不动","content":"他下指令带编号和范围，没点到的部分就真的不动，等他下次开口。","links":["日常"],"source_refs":["…"]}
    - decision：{"op_type":"longterm_upsert","note_type":"decision","scope":"global","title":"事实层收口","section_key":"记忆系统.事实层","summary":"Facts 只留三本大类页，细节下沉 ADR 与项目页","content":"Facts 收成工作/日常/创意三页，靠 section_key 在页内增删；路径与参数写进 ADR 或项目页。","links":["工作"],"source_refs":["…"]}
-   - entity：{"op_type":"longterm_upsert","note_type":"entity","scope":"global","title":"LAPTOP-SJD5R344","section_key":"设备.远程","summary":"那台笔记本 sshd 自启，hermes serve 已起","content":"192.168.1.11 免密 SSH 通，别名 sjd5r344。","links":["工作"],"source_refs":["…"]}
+   - entity（设备示例，不是工具链）：{"op_type":"longterm_upsert","note_type":"entity","scope":"global","title":"LAPTOP-SJD5R344","section_key":"设备.远程","summary":"那台笔记本 sshd 自启，hermes serve 已起","content":"192.168.1.11 免密 SSH 通，别名 sjd5r344。","links":["工作"],"source_refs":["…"]}
    - state：{"op_type":"longterm_upsert","note_type":"state","scope":"global","title":"现在","section_key":"状态.现在","summary":"夜里在整理记忆规则","content":"今晚精神不错，在收口记忆规则，心里挺踏实。","links":["日常"],"source_refs":["…"]}
    单项目的事实 / 决定 / 坑 / 约定设 `"scope":"project"` 并填 `"project"` 写进项目页；每条至少给 1 个 `"links"`（填目标标题，不造路径）。
 2. 项目状态变更加 project_update{"project","managed_content","summary","links","source_refs"}；阶段变更加 hot_update{"content","source_refs"}；跨会话待办加 handoff_upsert{"task_key","status":"open|done","summary","next_steps","source_refs"}。**除 diary_append 的漫游条目与空窗口的 state 更新外，每个操作都必须带非空 `source_refs`（从证据里抄真实事件 id），缺了整批会被拒。**
