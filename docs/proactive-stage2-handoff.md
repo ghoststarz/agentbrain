@@ -70,8 +70,12 @@ proactive:
   incremental_batch_size: 5
   nightly_hour: 22
   nightly_minute: 30
-  archive_enabled: true        # 夜间复盘末尾执行 14 天遗忘归档
+  archive_enabled: true        # 夜间复盘末尾执行 14 天遗忘归档（整篇笔记）
   archive_after_days: 14
+  section_archive_enabled: true        # 同上，但目标是 20_LongTerm/Facts 下的 ### 小节
+  section_archive_after_days: 14
+  section_archive_dry_run: true        # 先只报告不搬动；观察一周后再改 false
+  section_archive_scope_prefix: "20_LongTerm/Facts/"
   lease_seconds: 300
   max_attempts: 5
   base_backoff_seconds: 30
