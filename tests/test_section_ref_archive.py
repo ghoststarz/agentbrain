@@ -478,7 +478,10 @@ def test_10_cli_sections_readonly_output_and_json(tmp_path: Path, capsys) -> Non
     rc = cli_main(["--config", str(cfg.broker_config_path), "sections", "--stale", "14"])
     assert rc == 0
     out = capsys.readouterr().out
-    assert "20_LongTerm/Facts/FACT-01-偏好.md | 饮品口味 | 上次引用 从未 |" in out
+    # 输出格式在 Lily 验收时改为「按页分组 + 上次引用日期 + 候选标记」（用户要的是可以
+    # 逐节看到上次引用日期，旧的一行式只看得到候选）。判据仍是：候选节出现、且带日期。
+    assert "20_LongTerm/Facts/FACT-01-偏好.md" in out
+    assert "饮品口味 ｜ 上次引用 从未 ｜ 20 天 ← 候选" in out
     assert "候选：1 条" in out
     assert _sha256(src_path) == before_hash
 

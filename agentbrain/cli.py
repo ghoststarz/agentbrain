@@ -71,7 +71,13 @@ def _cmd_search(config: AppConfig, query: str) -> int:
     return 0
 
 
-def _cmd_sections(config: AppConfig, *, stale: int | None, as_json: bool) -> int:
+def _cmd_sections(
+    config: AppConfig,
+    *,
+    stale: int | None,
+    as_json: bool,
+    all_sections: bool = False,
+) -> int:
     from agentbrain.archive import plan_section_archive
 
     stale_days = max(
@@ -80,41 +86,95 @@ def _cmd_sections(config: AppConfig, *, stale: int | None, as_json: bool) -> int
     )
     now_us = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1_000_000)
     candidates = plan_section_archive(config, now_us, days=stale_days)
+    cand_keys = {(c.note_path, c.section_key) for c in candidates}
+    scope_prefix = (
+        str(config.memory.proactive.section_archive_scope_prefix or "20_LongTerm/Facts/")
+        .replace("\\", "/")
+        .strip()
+        or "20_LongTerm/Facts/"
+    )
+
+    def _date(ts_us: int) -> str:
+        if int(ts_us or 0) <= 0:
+            return "从未"
+        return dt.datetime.fromtimestamp(int(ts_us) / 1_000_000, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+
+    scope_rows: list[dict[str, object]] = []
+    db_path = config.broker.db_path
+    if db_path.exists():
+        try:
+            with connect_db(db_path) as conn:
+                tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sections'"
+                ).fetchone()
+                if tbl is not None:
+                    for row in conn.execute(
+                        """
+                        SELECT note_path, section_key, heading, first_seen_us, last_ref_us, last_update_us
+                        FROM sections
+                        WHERE archived_at_utc IS NULL
+                        ORDER BY note_path, section_key
+                        """
+                    ).fetchall():
+                        note_path = str(row["note_path"] or "")
+                        if not note_path.startswith(scope_prefix):
+                            continue
+                        first_seen_us = int(row["first_seen_us"] or 0)
+                        last_ref_us = int(row["last_ref_us"] or 0)
+                        last_update_us = int(row["last_update_us"] or 0)
+                        effective_last_us = max(first_seen_us, last_ref_us, last_update_us)
+                        scope_rows.append(
+                            {
+                                "note_path": note_path,
+                                "section_key": str(row["section_key"] or ""),
+                                "heading": str(row["heading"] or ""),
+                                "last_ref": _date(last_ref_us),
+                                "last_ref_us": last_ref_us,
+                                "first_seen_us": first_seen_us,
+                                "last_update_us": last_update_us,
+                                "effective_last_us": effective_last_us,
+                                "stale_days": max(0, (now_us - effective_last_us) // (86_400 * 1_000_000)),
+                            }
+                        )
+        except Exception as exc:  # noqa: BLE001
+            print(f"读取 sections 失败：{type(exc).__name__}: {exc}", file=sys.stderr)
 
     if as_json:
         payload = []
         for cand in candidates:
-            last_ref_str = (
-                dt.datetime.fromtimestamp(cand.last_ref_us / 1_000_000, tz=dt.timezone.utc).strftime("%Y-%m-%d")
-                if cand.last_ref_us > 0
-                else "从未"
-            )
-            age_days = max(0, (now_us - cand.effective_last_us) // (86_400 * 1_000_000))
             payload.append(
                 {
                     "note_path": cand.note_path,
                     "section_key": cand.section_key,
                     "heading": cand.heading,
-                    "last_ref": last_ref_str,
+                    "last_ref": _date(cand.last_ref_us),
                     "last_ref_us": cand.last_ref_us,
                     "first_seen_us": cand.first_seen_us,
                     "last_update_us": cand.last_update_us,
                     "effective_last_us": cand.effective_last_us,
-                    "stale_days": age_days,
+                    "stale_days": max(0, (now_us - cand.effective_last_us) // (86_400 * 1_000_000)),
                 }
             )
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    for cand in candidates:
-        last_ref_str = (
-            dt.datetime.fromtimestamp(cand.last_ref_us / 1_000_000, tz=dt.timezone.utc).strftime("%Y-%m-%d")
-            if cand.last_ref_us > 0
-            else "从未"
-        )
-        age_days = max(0, (now_us - cand.effective_last_us) // (86_400 * 1_000_000))
-        print(f"{cand.note_path} | {cand.heading} | 上次引用 {last_ref_str} | {age_days} 天")
-    print(f"候选：{len(candidates)} 条")
+    rows = sorted(scope_rows, key=lambda r: (-int(r["stale_days"]), str(r["note_path"]), str(r["section_key"])))
+    if not all_sections:
+        rows = [r for r in rows if (str(r["note_path"]), str(r["section_key"])) in cand_keys]
+    if not rows:
+        print(f"候选：0 条（范围内小节共 {len(scope_rows)} 个，均未超过 {stale_days} 天；加 --all 查看全部）")
+        return 0
+
+    cur_path = ""
+    for r in rows:
+        if r["note_path"] != cur_path:
+            cur_path = str(r["note_path"])
+            print(f"\n{cur_path}")
+        flag = " ← 候选" if (str(r["note_path"]), str(r["section_key"])) in cand_keys else ""
+        print(f"  {r['heading']} ｜ 上次引用 {r['last_ref']} ｜ {r['stale_days']} 天{flag}")
+    print(
+        f"\n候选：{len(candidates)} 条（阈值 {stale_days} 天；范围内小节共 {len(scope_rows)} 个）"
+    )
     return 0
 
 
@@ -215,6 +275,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sections = sub.add_parser("sections", help="只读查看超过阈值未被引用的小节归档候选")
     p_sections.add_argument("--stale", type=int, default=None, help="未引用天数阈值（默认取配置 section_archive_after_days）")
     p_sections.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_sections.add_argument("--all", action="store_true", dest="all_sections", help="列出范围内全部小节（不只候选）")
     sub.add_parser("status", help="查看索引状态")
     sub.add_parser("doctor", help="环境与 SOUL 漂移诊断")
     p_agy = sub.add_parser("sync-agy", help="把身份与热记忆写进 agy 的全局规则文件")
@@ -295,7 +356,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "search":
         return _cmd_search(config, " ".join(args.query))
     if args.command == "sections":
-        return _cmd_sections(config, stale=args.stale, as_json=bool(args.json))
+        return _cmd_sections(
+            config,
+            stale=args.stale,
+            as_json=bool(args.json),
+            all_sections=bool(getattr(args, "all_sections", False)),
+        )
     if args.command == "status":
         return _cmd_status(config)
     if args.command == "doctor":
