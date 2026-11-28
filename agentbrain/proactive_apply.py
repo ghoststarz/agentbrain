@@ -1599,6 +1599,13 @@ def validate_and_apply_batch(
                     op["_needs_seq_alloc"] = False
                     op["_resolved_rel"] = rel
                     op["_resolved_target"] = target
+                elif note_type == "entity":
+                    # Entities 是白名单目录（Lily.md / STATE.md）：entity 页只允许就地更新已有页面，
+                    # 新建必须由用户明确要求后人工创建。实测夜间复盘会把「winui 工具链」当 entity 建页。
+                    raise BatchValidationError(
+                        f"operation[{idx}] entity 页不允许新建（Entities 下只有既有页面）；"
+                        f"工具、方案、方法请用 fact 小节或 decision"
+                    )
                 elif note_type in _SEQ_PREFIX_BY_TYPE:
                     if expected_hash and not _already_applied:
                         raise ConflictError(

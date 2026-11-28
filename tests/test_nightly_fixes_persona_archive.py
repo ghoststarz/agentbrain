@@ -105,7 +105,8 @@ def test_req1_oversized_event_splits_deterministically_without_raising(tmp_path:
         proactive=ProactiveConfig(
             enabled=True,
             # 系统提示词开销约 2.2k 字，2400 的预算连一个分段都装不下；本用例要的是「超长事件确定性切分」
-            model_max_context_chars=4000,
+            # review_system 扩容后系统段约 3.2k 字；本用例要测的是超长事件切分，不是预算
+            model_max_context_chars=4600,
             max_payload_chars=16000,
         ),
     )
@@ -638,13 +639,6 @@ def test_req7_unified_new_note_naming_and_fact_key_preservation(tmp_path: Path) 
                 },
                 {
                     "op_type": "longterm_upsert",
-                    "note_type": "entity",
-                    "title": "AgentBrain",
-                    "content": "实体正文",
-                    "source_refs": ["nm-3"],
-                },
-                {
-                    "op_type": "longterm_upsert",
                     "note_type": "moc",
                     "title": "记忆系统索引",
                     "content": "MOC 正文",
@@ -668,10 +662,12 @@ def test_req7_unified_new_note_naming_and_fact_key_preservation(tmp_path: Path) 
         },
         clock=clock,
     )
-    assert summary.applied_count == 6
+    # entity 页默认关闭（用户 2026-11-29 口径）：批次里不再含 entity 操作，故为 5 条
+    assert summary.applied_count == 5
     assert (cfg.profile_dir / "20_LongTerm" / "Facts" / "FACT-01-标题-含全角冒号-和空格.md").exists()
     assert (cfg.profile_dir / "20_LongTerm" / "Decisions" / "ADR-01-采用新命名规范.md").exists()
-    assert (cfg.profile_dir / "20_LongTerm" / "Entities" / "ENTITY-AgentBrain.md").exists()
+    # Entities 是白名单：复盘不许新建 entity 页
+    assert not list((cfg.profile_dir / "20_LongTerm" / "Entities").glob("ENTITY-*.md"))
     assert (cfg.profile_dir / "20_LongTerm" / "MOC" / "MOC-记忆系统索引.md").exists()
     assert (cfg.profile_dir / "20_LongTerm" / "Projects" / "PROJ-01-新项目.md").exists()
 

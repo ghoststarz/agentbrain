@@ -6,6 +6,8 @@ import datetime as dt
 import os
 from pathlib import Path
 
+import pytest
+
 from agentbrain.acl import AuthIdentity
 from agentbrain.archive import plan_archive
 from agentbrain.config import AppConfig, BrokerConfig, MemoryConfig, ProactiveConfig
@@ -16,6 +18,7 @@ from agentbrain.proactive_apply import (
     _build_new_note_filename,
     validate_and_apply_batch,
 )
+from agentbrain.proactive_apply import BatchValidationError
 from agentbrain.proactive_clock import ManualClock, dt_to_us
 from agentbrain.prompt_lib import load_prompt
 from agentbrain.server import BrokerService
@@ -262,8 +265,8 @@ def test_prompt_assets_cover_fact_pages_and_state_slots() -> None:
     for token in ("`工作`", "`日常`", "`创意`", "merge_into", "状态.现在", "状态.这几天"):
         assert token in sys_text
     assert "新开一本" in sys_text
-    # entity 只收人与设备：工具链必须落 fact 小节或 decision（实测 nightly 曾为 winui 建 entity 页）
-    assert "工具链" in sys_text and "不进 entity" in sys_text
+    # entity 页默认关闭：Entities 是白名单，校验层拒绝新建（实测夜间曾为 winui 建 entity 页）
+    assert "白名单" in sys_text and "不要输出 entity 操作" in sys_text
     assert "no_change" not in sys_text
     for nt in ('"fact"', '"decision"', '"entity"', '"state"'):
         assert nt in sys_text
@@ -279,3 +282,41 @@ def test_prompt_assets_cover_fact_pages_and_state_slots() -> None:
         first_line = text.splitlines()[0]
         assert first_line.startswith("你是 Lily 本人"), f"{name} 首句缺少身份声明"
         assert "状态.现在" in text and "状态.这几天" in text, f"{name} 缺少 state 槽位提醒"
+
+
+def test_entity_page_creation_is_blocked(tmp_path: Path) -> None:
+    """Entities 是白名单目录：entity 只能就地更新既有页面，新建一律拒绝（实测夜间曾建出 winui 工具链页）。"""
+    tz = dt.timezone(dt.timedelta(hours=8))
+    clock = ManualClock(dt.datetime(2026, 11, 29, 10, 0, tzinfo=dt.timezone.utc), tz=tz)
+    cfg = _make_cfg(tmp_path)
+    store = ProactiveStore.from_app_config(cfg, clock=clock)
+    for i in range(1, 6):
+        store.ingest_event(client="hermes", session_id="s-ent", event_id=f"en-{i}", content=f"turn {i}")
+    job = store.claim_job("w-ent")
+    assert job is not None
+    events = store.get_job_events(job.job_id)
+
+    with pytest.raises(BatchValidationError, match="entity 页不允许新建"):
+        validate_and_apply_batch(
+            cfg,
+            store,
+            job,
+            events,
+            {
+                "outcome": "operations",
+                "operations": [
+                    {
+                        "op_type": "longterm_upsert",
+                        "note_type": "entity",
+                        "title": "winui 桌面控制工具链",
+                        "section_key": "工具.桌面控制",
+                        "summary": "一次性进程 CLI",
+                        "content": "winui 五个命令，零常驻。",
+                        "source_refs": ["en-1"],
+                    }
+                ],
+            },
+            clock=clock,
+        )
+    entities = cfg.profile_dir / "20_LongTerm" / "Entities"
+    assert sorted(p.name for p in entities.glob("*.md")) == []
