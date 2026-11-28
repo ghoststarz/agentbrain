@@ -250,7 +250,8 @@ CREATE TABLE IF NOT EXISTS archive_log (
     mtime_us INTEGER NOT NULL,
     last_access_us INTEGER NOT NULL,
     archived_at_utc TEXT NOT NULL,
-    archive_version INTEGER NOT NULL DEFAULT 1
+    archive_version INTEGER NOT NULL DEFAULT 1,
+    kind TEXT NOT NULL DEFAULT 'file'
 );
 """
 
@@ -464,6 +465,9 @@ class ProactiveStore:
         job_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
         if "last_error_at_utc" not in job_cols:
             conn.execute("ALTER TABLE jobs ADD COLUMN last_error_at_utc TEXT")
+        arch_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(archive_log)").fetchall()}
+        if "kind" not in arch_cols:
+            conn.execute("ALTER TABLE archive_log ADD COLUMN kind TEXT NOT NULL DEFAULT 'file'")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_events_cross_route "
             "ON events(client, session_id, content_hash, occurred_at_us)"
@@ -2539,14 +2543,15 @@ class ProactiveStore:
         last_access_us: int,
         archived_at_utc: str,
         archive_version: int = 1,
+        kind: str = "file",
     ) -> None:
         """写入一条归档审计记录到 archive_log 表。"""
         with self._tx() as conn:
             conn.execute(
                 """
                 INSERT INTO archive_log (
-                    note_path, archived_path, mtime_us, last_access_us, archived_at_utc, archive_version
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    note_path, archived_path, mtime_us, last_access_us, archived_at_utc, archive_version, kind
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     note_path,
@@ -2555,6 +2560,7 @@ class ProactiveStore:
                     int(last_access_us),
                     archived_at_utc,
                     int(archive_version),
+                    str(kind or "file"),
                 ),
             )
 

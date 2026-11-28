@@ -126,6 +126,10 @@ class ProactiveConfig:
     model_max_output_tokens: int = 8192
     archive_enabled: bool = False
     archive_after_days: int = 14
+    section_archive_enabled: bool = False
+    section_archive_after_days: int = 14
+    section_archive_dry_run: bool = True
+    section_archive_scope_prefix: str = "20_LongTerm/Facts/"
     nightly_always_diary: bool = False
     prefetch_min_score: float = 1.0
     section_audit_enabled: bool = False
@@ -438,6 +442,15 @@ def load_memory_config(
         model_max_output_tokens=model_max_output_tokens,
         archive_enabled=_require_bool(proactive_raw, "archive_enabled", False),
         archive_after_days=max(1, int(proactive_raw.get("archive_after_days", 14))),
+        section_archive_enabled=_require_bool(proactive_raw, "section_archive_enabled", False),
+        section_archive_after_days=max(1, int(proactive_raw.get("section_archive_after_days", 14))),
+        section_archive_dry_run=_require_bool(proactive_raw, "section_archive_dry_run", True),
+        section_archive_scope_prefix=(
+            str(proactive_raw.get("section_archive_scope_prefix") or "20_LongTerm/Facts/")
+            .replace("\\", "/")
+            .strip()
+            or "20_LongTerm/Facts/"
+        ),
         nightly_always_diary=_require_bool(proactive_raw, "nightly_always_diary", False),
         prefetch_min_score=float(proactive_raw.get("prefetch_min_score", 1.0)),
         section_audit_enabled=section_audit_enabled,

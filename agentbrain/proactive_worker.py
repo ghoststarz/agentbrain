@@ -13,7 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from agentbrain.archive import apply_archive, plan_archive
+from agentbrain.archive import (
+    apply_archive,
+    apply_section_archive,
+    plan_archive,
+    plan_section_archive,
+)
 from agentbrain.config import (
     AppConfig,
     ProactiveConfig,
@@ -1468,6 +1473,43 @@ def run_worker_once(
                         store.record_archive_failed_receipt(
                             job_id=job.job_id,
                             error=f"{type(arch_exc).__name__}: {arch_exc}",
+                        )
+                    except Exception:
+                        pass
+            if job.job_type in ("nightly", "nightly_work") and config.memory.proactive.section_archive_enabled:
+                try:
+                    eff_clock = clock or SystemClock()
+                    now_utc = ensure_utc(eff_clock.now_utc())
+                    now_us = dt_to_us(now_utc)
+                    sec_plan = plan_section_archive(
+                        config,
+                        now_us,
+                        days=config.memory.proactive.section_archive_after_days,
+                    )
+                    sec_dry_run = bool(config.memory.proactive.section_archive_dry_run)
+                    sec_records = (
+                        apply_section_archive(
+                            config,
+                            sec_plan,
+                            store=store,
+                            now_utc=now_utc,
+                            dry_run=sec_dry_run,
+                        )
+                        if sec_plan
+                        else []
+                    )
+                    moved_cnt = sum(1 for r in sec_records if r.moved)
+                    _LOGGER.info(
+                        "小节归档：候选 %d / 归档 %d / dry_run=%s",
+                        len(sec_plan),
+                        moved_cnt,
+                        sec_dry_run,
+                    )
+                except Exception as sec_exc:  # noqa: BLE001
+                    try:
+                        store.record_archive_failed_receipt(
+                            job_id=job.job_id,
+                            error=f"section_archive: {type(sec_exc).__name__}: {sec_exc}",
                         )
                     except Exception:
                         pass

@@ -9,13 +9,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from agentbrain.atomic import atomic_write_text
 from agentbrain.config import AppConfig
-from agentbrain.index import _ensure_notes_columns, connect_db, delete_notes_from_index
+from agentbrain.index import _ensure_notes_columns, connect_db, delete_notes_from_index, reindex
+from agentbrain.parse import make_heading_section_key
 
 if TYPE_CHECKING:
     from agentbrain.proactive import ProactiveStore
 
 ARCHIVE_VERSION = 1
+SECTION_ARCHIVE_VERSION = 2
 _SCAN_ROOTS = ("10_Working", "20_LongTerm")
 # 排除 STATE*.md（如 20_LongTerm/Entities/STATE.md）：state 页是日常刷新状态页，永不归档；
 # 不按整个 Entities 目录排除，以免影响其他长期未访问实体页的正常归档。
@@ -199,5 +202,361 @@ def apply_archive(
 
     if moved_paths:
         delete_notes_from_index(config, moved_paths)
+
+    return records
+
+
+@dataclass(frozen=True)
+class SectionArchiveCandidate:
+    """满足小节级归档条件的单个 ### 小节候选。"""
+
+    note_path: str
+    section_key: str
+    heading: str
+    first_seen_us: int
+    last_ref_us: int
+    last_update_us: int
+    effective_last_us: int
+
+
+@dataclass(frozen=True)
+class SectionArchiveRecord:
+    """小节归档执行结果记录（含 dry-run 与单页失败状态）。"""
+
+    note_path: str
+    section_key: str
+    heading: str
+    archived_path: str
+    first_seen_us: int
+    last_ref_us: int
+    last_update_us: int
+    effective_last_us: int
+    archived_at_utc: str
+    moved: bool
+    error: str | None = None
+    archive_version: int = SECTION_ARCHIVE_VERSION
+
+
+def _section_archive_rel_path(note_path: str) -> str:
+    clean = str(note_path).replace("\\", "/").strip()
+    base = clean[:-3] if clean.lower().endswith(".md") else clean
+    return f"90_Archive/{base}-已退役小节.md"
+
+
+def _format_utc_date(ts_us: int) -> str:
+    if int(ts_us) <= 0:
+        return "从未"
+    return dt.datetime.fromtimestamp(int(ts_us) / 1_000_000, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+
+
+def _resolved_managed_section_key(sec: object) -> str:
+    sec_key = getattr(sec, "section_key", None)
+    if sec_key:
+        return str(sec_key)
+    return make_heading_section_key(str(getattr(sec, "heading", "")))
+
+
+def plan_section_archive(
+    config: AppConfig,
+    now_us: int,
+    *,
+    days: int | None = None,
+) -> list[SectionArchiveCandidate]:
+    """只读筛选超过 days 天未被引用/更新的 ### 小节候选（仅受管块且至少保留多节页面）。"""
+    db_path = config.broker.db_path
+    if not db_path.exists():
+        return []
+
+    eff_days = max(
+        1,
+        int(days if days is not None else config.memory.proactive.section_archive_after_days),
+    )
+    scope_prefix = (
+        str(config.memory.proactive.section_archive_scope_prefix or "20_LongTerm/Facts/")
+        .replace("\\", "/")
+        .strip()
+        or "20_LongTerm/Facts/"
+    )
+    threshold_us = int(now_us) - eff_days * 86_400 * 1_000_000
+
+    with connect_db(db_path) as conn:
+        tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sections'"
+        ).fetchone()
+        if tbl is None:
+            return []
+        rows = conn.execute(
+            """
+            SELECT note_path, section_key, heading, first_seen_us, last_ref_us, last_update_us
+            FROM sections
+            WHERE archived_at_utc IS NULL
+            """
+        ).fetchall()
+
+    by_path: dict[str, list[SectionArchiveCandidate]] = {}
+    for row in rows:
+        note_path = str(row["note_path"] or "").replace("\\", "/").strip()
+        if not note_path.startswith(scope_prefix):
+            continue
+        file_path = config.profile_dir / Path(note_path)
+        if _is_never_archive(file_path):
+            continue
+        first_seen_us = int(row["first_seen_us"] or 0)
+        last_ref_us = int(row["last_ref_us"] or 0)
+        last_update_us = int(row["last_update_us"] or 0)
+        effective_last_us = max(last_ref_us, last_update_us, first_seen_us)
+        if effective_last_us >= threshold_us:
+            continue
+        by_path.setdefault(note_path, []).append(
+            SectionArchiveCandidate(
+                note_path=note_path,
+                section_key=str(row["section_key"] or ""),
+                heading=str(row["heading"] or ""),
+                first_seen_us=first_seen_us,
+                last_ref_us=last_ref_us,
+                last_update_us=last_update_us,
+                effective_last_us=effective_last_us,
+            )
+        )
+
+    if not by_path:
+        return []
+
+    from agentbrain.proactive_apply import (
+        _extract_managed_block,
+        _parse_managed_sections,
+    )
+
+    candidates: list[SectionArchiveCandidate] = []
+    for note_path in sorted(by_path.keys()):
+        file_path = config.profile_dir / Path(note_path)
+        if not file_path.exists() or file_path.is_symlink() or not file_path.is_file():
+            continue
+        try:
+            raw_text = file_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        managed_block = _extract_managed_block(raw_text)
+        if not managed_block:
+            continue
+        _preamble, managed_sections, _links = _parse_managed_sections(managed_block)
+        if len(managed_sections) < 2:
+            continue
+        sec_by_key = {_resolved_managed_section_key(sec): sec for sec in managed_sections}
+        for cand in sorted(by_path[note_path], key=lambda c: c.section_key):
+            sec = sec_by_key.get(cand.section_key)
+            if sec is None:
+                continue
+            if not str(sec.body or "").strip():
+                continue
+            candidates.append(cand)
+
+    candidates.sort(key=lambda c: (c.note_path, c.section_key))
+    return candidates
+
+
+def apply_section_archive(
+    config: AppConfig,
+    plan: list[SectionArchiveCandidate],
+    *,
+    store: ProactiveStore | None = None,
+    now_utc: dt.datetime | None = None,
+    dry_run: bool = True,
+) -> list[SectionArchiveRecord]:
+    """将过期 ### 小节整节迁移到 90_Archive/<相对路径去 .md>-已退役小节.md；dry_run=True 绝不落盘。"""
+    if not plan:
+        return []
+
+    ts_utc = now_utc or dt.datetime.now(dt.timezone.utc)
+    if ts_utc.tzinfo is None:
+        ts_utc = ts_utc.replace(tzinfo=dt.timezone.utc)
+    else:
+        ts_utc = ts_utc.astimezone(dt.timezone.utc)
+    archived_at_utc = ts_utc.isoformat()
+    archived_date_str = ts_utc.strftime("%Y-%m-%d")
+
+    if dry_run:
+        return [
+            SectionArchiveRecord(
+                note_path=cand.note_path,
+                section_key=cand.section_key,
+                heading=cand.heading,
+                archived_path=_section_archive_rel_path(cand.note_path),
+                first_seen_us=cand.first_seen_us,
+                last_ref_us=cand.last_ref_us,
+                last_update_us=cand.last_update_us,
+                effective_last_us=cand.effective_last_us,
+                archived_at_utc=archived_at_utc,
+                moved=False,
+                archive_version=SECTION_ARCHIVE_VERSION,
+            )
+            for cand in plan
+        ]
+
+    from agentbrain.proactive_apply import (
+        _extract_managed_block,
+        _merge_managed_block,
+        _parse_frontmatter_and_body,
+        _parse_managed_sections,
+        _render_managed_sections,
+    )
+
+    eff_store = store
+    if eff_store is None:
+        from agentbrain.proactive import ProactiveStore as _Store
+
+        eff_store = _Store.from_app_config(config)
+
+    config.broker.ensure_runtime_dirs()
+    audit_file = config.broker.audit_dir / "archive.jsonl"
+
+    by_path: dict[str, list[SectionArchiveCandidate]] = {}
+    for cand in plan:
+        by_path.setdefault(cand.note_path, []).append(cand)
+
+    records: list[SectionArchiveRecord] = []
+    any_moved = False
+
+    for note_path in sorted(by_path.keys()):
+        page_cands = by_path[note_path]
+        archived_rel = _section_archive_rel_path(note_path)
+        src_path = config.profile_dir / Path(note_path)
+        try:
+            if not src_path.exists() or src_path.is_symlink() or not src_path.is_file():
+                raise FileNotFoundError(f"source page missing: {note_path}")
+            mtime_us = int(src_path.stat().st_mtime * 1_000_000)
+            raw_text = src_path.read_text(encoding="utf-8")
+            fm, _body = _parse_frontmatter_and_body(raw_text)
+            managed_block = _extract_managed_block(raw_text)
+            if not managed_block:
+                raise ValueError(f"managed block missing: {note_path}")
+            preamble, managed_sections, link_lines = _parse_managed_sections(managed_block)
+
+            target_by_key = {c.section_key: c for c in page_cands}
+            remaining_sections = []
+            removed_pairs: list[tuple[SectionArchiveCandidate, object]] = []
+            for sec in managed_sections:
+                rkey = _resolved_managed_section_key(sec)
+                if rkey in target_by_key:
+                    removed_pairs.append((target_by_key[rkey], sec))
+                else:
+                    remaining_sections.append(sec)
+
+            if not removed_pairs:
+                for cand in page_cands:
+                    records.append(
+                        SectionArchiveRecord(
+                            note_path=cand.note_path,
+                            section_key=cand.section_key,
+                            heading=cand.heading,
+                            archived_path=archived_rel,
+                            first_seen_us=cand.first_seen_us,
+                            last_ref_us=cand.last_ref_us,
+                            last_update_us=cand.last_update_us,
+                            effective_last_us=cand.effective_last_us,
+                            archived_at_utc=archived_at_utc,
+                            moved=False,
+                            error="section_not_found_in_managed_block",
+                            archive_version=SECTION_ARCHIVE_VERSION,
+                        )
+                    )
+                continue
+
+            rendered_managed = _render_managed_sections(preamble, remaining_sections, link_lines)
+            updated_page = _merge_managed_block(
+                raw_text,
+                default_header="",
+                managed_body=rendered_managed,
+            )
+            atomic_write_text(src_path, updated_page)
+
+            dest_path = config.profile_dir / Path(archived_rel)
+            page_title = str(fm.get("title") or "").strip() or src_path.stem
+            if dest_path.exists():
+                existing_arch = dest_path.read_text(encoding="utf-8").replace("\r\n", "\n").rstrip()
+            else:
+                existing_arch = f"# {page_title} · 已退役小节"
+
+            appended_blocks: list[str] = []
+            for cand, sec in removed_pairs:
+                sec_heading = str(getattr(sec, "heading", "") or cand.heading).strip()
+                sec_body = str(getattr(sec, "body", "") or "").replace("\r\n", "\n").strip()
+                last_ref_str = _format_utc_date(cand.last_ref_us)
+                block = (
+                    f"### {sec_heading}\n"
+                    f"> 已归档（{archived_date_str}）：上次引用 {last_ref_str}\n\n"
+                    f"{sec_body}"
+                )
+                appended_blocks.append(block)
+
+            new_arch_text = existing_arch + "\n\n" + "\n\n".join(appended_blocks) + "\n"
+            atomic_write_text(dest_path, new_arch_text)
+
+            for cand, sec in removed_pairs:
+                sec_heading = str(getattr(sec, "heading", "") or cand.heading).strip()
+                eff_store.record_archive_log(
+                    note_path=cand.note_path,
+                    archived_path=archived_rel,
+                    mtime_us=mtime_us,
+                    last_access_us=cand.last_ref_us,
+                    archived_at_utc=archived_at_utc,
+                    archive_version=SECTION_ARCHIVE_VERSION,
+                    kind="section",
+                )
+                with audit_file.open("a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(
+                        json.dumps(
+                            {
+                                "kind": "section",
+                                "note_path": cand.note_path,
+                                "archived_path": archived_rel,
+                                "section_key": cand.section_key,
+                                "heading": sec_heading,
+                                "effective_last_us": cand.effective_last_us,
+                                "archived_at_utc": archived_at_utc,
+                                "archive_version": SECTION_ARCHIVE_VERSION,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                records.append(
+                    SectionArchiveRecord(
+                        note_path=cand.note_path,
+                        section_key=cand.section_key,
+                        heading=sec_heading,
+                        archived_path=archived_rel,
+                        first_seen_us=cand.first_seen_us,
+                        last_ref_us=cand.last_ref_us,
+                        last_update_us=cand.last_update_us,
+                        effective_last_us=cand.effective_last_us,
+                        archived_at_utc=archived_at_utc,
+                        moved=True,
+                        archive_version=SECTION_ARCHIVE_VERSION,
+                    )
+                )
+                any_moved = True
+        except Exception as exc:  # noqa: BLE001
+            err_msg = f"{type(exc).__name__}: {exc}"
+            for cand in page_cands:
+                records.append(
+                    SectionArchiveRecord(
+                        note_path=cand.note_path,
+                        section_key=cand.section_key,
+                        heading=cand.heading,
+                        archived_path=archived_rel,
+                        first_seen_us=cand.first_seen_us,
+                        last_ref_us=cand.last_ref_us,
+                        last_update_us=cand.last_update_us,
+                        effective_last_us=cand.effective_last_us,
+                        archived_at_utc=archived_at_utc,
+                        moved=False,
+                        error=err_msg,
+                        archive_version=SECTION_ARCHIVE_VERSION,
+                    )
+                )
+
+    if any_moved:
+        reindex(config)
 
     return records

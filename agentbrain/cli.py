@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import json
 import sqlite3
@@ -67,6 +68,53 @@ def _cmd_reindex(config: AppConfig) -> int:
 def _cmd_search(config: AppConfig, query: str) -> int:
     res = search_notes(config, query)
     print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_sections(config: AppConfig, *, stale: int | None, as_json: bool) -> int:
+    from agentbrain.archive import plan_section_archive
+
+    stale_days = max(
+        1,
+        int(stale if stale is not None else config.memory.proactive.section_archive_after_days),
+    )
+    now_us = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1_000_000)
+    candidates = plan_section_archive(config, now_us, days=stale_days)
+
+    if as_json:
+        payload = []
+        for cand in candidates:
+            last_ref_str = (
+                dt.datetime.fromtimestamp(cand.last_ref_us / 1_000_000, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+                if cand.last_ref_us > 0
+                else "从未"
+            )
+            age_days = max(0, (now_us - cand.effective_last_us) // (86_400 * 1_000_000))
+            payload.append(
+                {
+                    "note_path": cand.note_path,
+                    "section_key": cand.section_key,
+                    "heading": cand.heading,
+                    "last_ref": last_ref_str,
+                    "last_ref_us": cand.last_ref_us,
+                    "first_seen_us": cand.first_seen_us,
+                    "last_update_us": cand.last_update_us,
+                    "effective_last_us": cand.effective_last_us,
+                    "stale_days": age_days,
+                }
+            )
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    for cand in candidates:
+        last_ref_str = (
+            dt.datetime.fromtimestamp(cand.last_ref_us / 1_000_000, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+            if cand.last_ref_us > 0
+            else "从未"
+        )
+        age_days = max(0, (now_us - cand.effective_last_us) // (86_400 * 1_000_000))
+        print(f"{cand.note_path} | {cand.heading} | 上次引用 {last_ref_str} | {age_days} 天")
+    print(f"候选：{len(candidates)} 条")
     return 0
 
 
@@ -164,6 +212,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("reindex", help="增量索引 Vault 笔记")
     p_search = sub.add_parser("search", help="检索记忆")
     p_search.add_argument("query", nargs="+", help="检索词")
+    p_sections = sub.add_parser("sections", help="只读查看超过阈值未被引用的小节归档候选")
+    p_sections.add_argument("--stale", type=int, default=None, help="未引用天数阈值（默认取配置 section_archive_after_days）")
+    p_sections.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     sub.add_parser("status", help="查看索引状态")
     sub.add_parser("doctor", help="环境与 SOUL 漂移诊断")
     p_agy = sub.add_parser("sync-agy", help="把身份与热记忆写进 agy 的全局规则文件")
@@ -243,6 +294,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_reindex(config)
     if args.command == "search":
         return _cmd_search(config, " ".join(args.query))
+    if args.command == "sections":
+        return _cmd_sections(config, stale=args.stale, as_json=bool(args.json))
     if args.command == "status":
         return _cmd_status(config)
     if args.command == "doctor":

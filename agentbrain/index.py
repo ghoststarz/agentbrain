@@ -53,7 +53,21 @@ CREATE TABLE IF NOT EXISTS chunks (
     note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
     idx INTEGER NOT NULL,
     text TEXT NOT NULL,
-    seg TEXT NOT NULL
+    seg TEXT NOT NULL,
+    section_key TEXT,
+    section_heading TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_path TEXT NOT NULL,
+    section_key TEXT NOT NULL,
+    heading TEXT NOT NULL,
+    first_seen_us INTEGER NOT NULL DEFAULT 0,
+    last_ref_us INTEGER NOT NULL DEFAULT 0,
+    last_update_us INTEGER NOT NULL DEFAULT 0,
+    archived_at_utc TEXT,
+    UNIQUE(note_path, section_key)
 );
 
 CREATE TABLE IF NOT EXISTS links (
@@ -104,6 +118,7 @@ END;
 
 CREATE INDEX IF NOT EXISTS idx_notes_fact_key ON notes(fact_key);
 CREATE INDEX IF NOT EXISTS idx_chunks_note_id ON chunks(note_id);
+CREATE INDEX IF NOT EXISTS idx_sections_path ON sections(note_path);
 CREATE INDEX IF NOT EXISTS idx_links_src_id ON links(src_id);
 CREATE INDEX IF NOT EXISTS idx_links_dst_id ON links(dst_id);
 """
@@ -151,6 +166,37 @@ def _ensure_notes_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE notes ADD COLUMN {col_name} {col_def}")
 
 
+def _ensure_chunks_columns(conn: sqlite3.Connection) -> None:
+    """兼容旧库：若 chunks 表缺少小节列或 sections 表缺失，原位补齐而不重建库。"""
+    existing_cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(chunks)").fetchall()
+    }
+    migrations = (
+        ("section_key", "TEXT"),
+        ("section_heading", "TEXT"),
+    )
+    for col_name, col_def in migrations:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE chunks ADD COLUMN {col_name} {col_def}")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            note_path TEXT NOT NULL,
+            section_key TEXT NOT NULL,
+            heading TEXT NOT NULL,
+            first_seen_us INTEGER NOT NULL DEFAULT 0,
+            last_ref_us INTEGER NOT NULL DEFAULT 0,
+            last_update_us INTEGER NOT NULL DEFAULT 0,
+            archived_at_utc TEXT,
+            UNIQUE(note_path, section_key)
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sections_path ON sections(note_path)")
+
+
 def init_db(config: AppConfig) -> Path:
     """初始化运行时目录与数据库表结构。"""
     config.broker.ensure_runtime_dirs()
@@ -158,6 +204,7 @@ def init_db(config: AppConfig) -> Path:
     with connect_db(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
         _ensure_notes_columns(conn)
+        _ensure_chunks_columns(conn)
         now = dt.datetime.now(dt.timezone.utc).isoformat()
         conn.execute(
             """
@@ -307,6 +354,9 @@ def reindex(config: AppConfig) -> ReindexStats:
     deleted = 0
 
     with connect_db(db_path) as conn:
+        _ensure_notes_columns(conn)
+        _ensure_chunks_columns(conn)
+        reindex_now_us = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1_000_000)
         existing_rows = conn.execute("SELECT id, path, mtime, hash FROM notes").fetchall()
         existing_by_path: dict[str, sqlite3.Row] = {str(r["path"]): r for r in existing_rows}
         seen_paths: set[str] = set()
@@ -318,13 +368,21 @@ def reindex(config: AppConfig) -> ReindexStats:
             mtime = float(stat.st_mtime)
 
             prev = existing_by_path.get(rel_path)
-            if prev is not None and abs(float(prev["mtime"]) - mtime) < 1e-6:
+            needs_section_backfill = False
+            if prev is not None:
+                null_sec_row = conn.execute(
+                    "SELECT 1 FROM chunks WHERE note_id = ? AND section_key IS NULL LIMIT 1",
+                    (int(prev["id"]),),
+                ).fetchone()
+                needs_section_backfill = null_sec_row is not None
+
+            if prev is not None and not needs_section_backfill and abs(float(prev["mtime"]) - mtime) < 1e-6:
                 skipped += 1
                 continue
 
             raw_text = file_path.read_text(encoding="utf-8")
             content_hash = _sha256_text(raw_text)
-            if prev is not None and str(prev["hash"]) == content_hash:
+            if prev is not None and not needs_section_backfill and str(prev["hash"]) == content_hash:
                 # 仅 mtime 变动但内容未变，更新 mtime 后跳过重建
                 conn.execute(
                     "UPDATE notes SET mtime = ? WHERE id = ?",
@@ -425,10 +483,39 @@ def reindex(config: AppConfig) -> ReindexStats:
 
             for idx, chunk_text in enumerate(parsed.chunks):
                 seg = segment_for_index(chunk_text)
-                conn.execute(
-                    "INSERT INTO chunks (note_id, idx, text, seg) VALUES (?, ?, ?, ?)",
-                    (note_id, idx, chunk_text, seg),
+                sec_key, sec_heading = (
+                    parsed.chunk_sections[idx]
+                    if idx < len(parsed.chunk_sections)
+                    else ("", "")
                 )
+                conn.execute(
+                    "INSERT INTO chunks (note_id, idx, text, seg, section_key, section_heading) VALUES (?, ?, ?, ?, ?, ?)",
+                    (note_id, idx, chunk_text, seg, sec_key, sec_heading),
+                )
+
+            # 维护 sections 表：新行写入 first_seen_us；已有行只更新 heading，绝不清零引用/更新时间戳
+            active_section_keys: set[str] = set()
+            for sec in parsed.sections:
+                active_section_keys.add(sec.key)
+                conn.execute(
+                    """
+                    INSERT INTO sections (
+                        note_path, section_key, heading,
+                        first_seen_us, last_ref_us, last_update_us, archived_at_utc
+                    ) VALUES (?, ?, ?, ?, 0, 0, NULL)
+                    ON CONFLICT(note_path, section_key) DO UPDATE SET
+                        heading = excluded.heading
+                    """,
+                    (rel_path, sec.key, sec.heading, reindex_now_us),
+                )
+            if active_section_keys:
+                placeholders = ",".join("?" for _ in active_section_keys)
+                conn.execute(
+                    f"DELETE FROM sections WHERE note_path = ? AND section_key NOT IN ({placeholders})",
+                    (rel_path, *sorted(active_section_keys)),
+                )
+            else:
+                conn.execute("DELETE FROM sections WHERE note_path = ?", (rel_path,))
 
             for link in parsed.links:
                 conn.execute(
@@ -450,6 +537,7 @@ def reindex(config: AppConfig) -> ReindexStats:
         for old_path, old_row in existing_by_path.items():
             if old_path not in seen_paths:
                 conn.execute("DELETE FROM notes WHERE id = ?", (int(old_row["id"]),))
+                conn.execute("DELETE FROM sections WHERE note_path = ?", (old_path,))
                 deleted += 1
 
         _resolve_link_targets(conn)
@@ -525,8 +613,69 @@ def touch_notes_access(
         _logger.debug("touch_notes_access failed (ignored): %s", exc)
 
 
+def touch_sections_access(
+    config: AppConfig,
+    refs: Iterable[tuple[str, str]],
+    *,
+    now_us: int | None = None,
+    as_update: bool = False,
+) -> None:
+    """批量刷新小节的 last_ref_us（as_update=True 时同时刷 last_update_us）。
+
+    「被引用」包含检索命中与复盘写入两种情况：前者只刷 last_ref，后者还代表内容
+    被改写，必须同时推进 last_update_us，否则写了新内容的小节仍会被 14 天时效退役。
+    失败时吞掉异常并记 debug 日志（不影响检索/复盘）。
+    """
+    clean_refs = sorted(
+        {
+            (str(p).replace("\\", "/").strip(), str(k).strip())
+            for p, k in refs
+            if str(p).strip() and str(k).strip()
+        }
+    )
+    if not clean_refs:
+        return
+    db_path = config.broker.db_path
+    if not db_path.exists():
+        return
+    ts_us = (
+        int(now_us)
+        if now_us is not None
+        else int(dt.datetime.now(dt.timezone.utc).timestamp() * 1_000_000)
+    )
+    try:
+        with connect_db(db_path) as conn:
+            _ensure_chunks_columns(conn)
+            if as_update:
+                conn.executemany(
+                    "UPDATE sections SET last_ref_us = MAX(COALESCE(last_ref_us, 0), ?), "
+                    "last_update_us = MAX(COALESCE(last_update_us, 0), ?) "
+                    "WHERE note_path = ? AND section_key = ?",
+                    [(ts_us, ts_us, p, k) for p, k in clean_refs],
+                )
+            else:
+                conn.executemany(
+                    "UPDATE sections SET last_ref_us = MAX(COALESCE(last_ref_us, 0), ?) WHERE note_path = ? AND section_key = ?",
+                    [(ts_us, p, k) for p, k in clean_refs],
+                )
+            conn.commit()
+    except Exception as exc:  # noqa: BLE001
+        _logger.debug("touch_sections_access failed (ignored): %s", exc)
+
+
+def section_snapshot(text: str, title: str = "") -> dict[str, tuple[str, str]]:
+    """解析文本中的 ### 小节快照：key -> (标题, 归一化正文)。用于比对写入是否改动了某节。"""
+    from agentbrain.parse import chunk_body_with_sections
+
+    try:
+        _chunks, _mapping, secs = chunk_body_with_sections(title or "note", text or "")
+    except Exception:  # noqa: BLE001
+        return {}
+    return {s.key: (s.heading, " ".join(s.text.split())) for s in secs}
+
+
 def delete_notes_from_index(config: AppConfig, rel_paths: Iterable[str]) -> int:
-    """从索引库删除指定路径的 notes / chunks / links 行。"""
+    """从索引库删除指定路径的 notes / chunks / links / sections 行。"""
     clean_paths = sorted({str(p).replace("\\", "/").strip() for p in rel_paths if str(p).strip()})
     if not clean_paths:
         return 0
@@ -535,7 +684,9 @@ def delete_notes_from_index(config: AppConfig, rel_paths: Iterable[str]) -> int:
         return 0
     removed = 0
     with connect_db(db_path) as conn:
+        _ensure_chunks_columns(conn)
         for rel in clean_paths:
+            conn.execute("DELETE FROM sections WHERE note_path = ?", (rel,))
             row = conn.execute("SELECT id FROM notes WHERE path = ?", (rel,)).fetchone()
             if row is None:
                 continue

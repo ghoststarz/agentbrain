@@ -13,7 +13,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from agentbrain.config import AppConfig, RetrievalConfig
-from agentbrain.index import _ensure_notes_columns, connect_db
+from agentbrain.index import (
+    _ensure_chunks_columns,
+    _ensure_notes_columns,
+    connect_db,
+    touch_sections_access,
+)
 from agentbrain.segment import segment_query, segment_text
 
 _logger = logging.getLogger(__name__)
@@ -36,6 +41,7 @@ class CandidateHit:
     weak_evidence: bool = False
     summary: str = ""
     updated: str = ""
+    section_keys: tuple[tuple[str, str], ...] = ()
 
 
 _MANAGED_MARKER_RE = re.compile(r"<!--\s*agentbrain:managed:(?:start|end)\s*-->")
@@ -393,9 +399,10 @@ def recall_fts(
         tok: _compute_token_idf(conn, tok, total_notes) for tok in evidence_tokens
     }
 
+    _ensure_chunks_columns(conn)
     matched_rows = conn.execute(
         """
-        SELECT c.id AS chunk_id, c.note_id, c.text, c.seg, bm25(chunks_fts) AS bm25_rank
+        SELECT c.id AS chunk_id, c.note_id, c.text, c.seg, c.section_key, bm25(chunks_fts) AS bm25_rank
         FROM chunks_fts f
         JOIN chunks c ON c.id = f.rowid
         WHERE chunks_fts MATCH ?
@@ -428,12 +435,15 @@ def recall_fts(
     note_best_chunk: dict[int, tuple[float, str]] = {}
     note_best_bm25: dict[int, tuple[float, str]] = {}
     note_matched_tokens: dict[int, set[str]] = {}
+    note_best_section: dict[int, tuple[str, str]] = {}
 
     for row in matched_rows:
         nid = int(row["note_id"])
         nrow, title_tokens, title_id_tokens = _get_note_and_title_tokens(nid)
         if nrow is None:
             continue
+
+        sec_key = str(row["section_key"] or "").strip()
 
         seg_tokens = set(str(row["seg"]).split())
         hit_tokens = {t for t in evidence_tokens if t in seg_tokens}
@@ -446,11 +456,19 @@ def recall_fts(
         prev = note_best_chunk.get(nid)
         if prev is None or chunk_c > prev[0]:
             note_best_chunk[nid] = (chunk_c, str(row["text"]))
+            note_best_section[nid] = (str(nrow["path"]), sec_key)
 
         bm25_rank = float(row["bm25_rank"])
         prev_bm25 = note_best_bm25.get(nid)
         if prev_bm25 is None or bm25_rank < prev_bm25[0]:
             note_best_bm25[nid] = (bm25_rank, str(row["text"]))
+
+    def _best_section_ref(nid: int) -> tuple[tuple[str, str], ...]:
+        """只把「最佳片段所属小节」算作被引用；OR 查询下同页共享通用 token 的其它小节不计入。"""
+        ref = note_best_section.get(nid)
+        if ref is None or not ref[1]:
+            return ()
+        return (ref,)
 
     scored_hits: list[CandidateHit] = []
     for nid, matched_toks in note_matched_tokens.items():
@@ -504,6 +522,7 @@ def recall_fts(
                 weak_evidence=False,
                 summary=_resolve_hit_summary(fm, excerpt),
                 updated=str(note_row["updated"] or ""),
+                section_keys=_best_section_ref(nid),
             )
         )
 
@@ -541,6 +560,7 @@ def recall_fts(
                     weak_evidence=True,
                     summary=_resolve_hit_summary(fm_weak, weak_excerpt),
                     updated=str(note_row["updated"] or ""),
+                    section_keys=_best_section_ref(nid),
                 )
             )
     else:
@@ -670,11 +690,23 @@ def search_notes(
             cooldown_blocked=cooldown_blocked,
             evidence_bypassed=evidence_bypassed,
         )
-        hit_paths = [str(h["path"]) for h in (result.get("hits") or []) if h.get("path")]
+        final_hit_list = list(result.get("hits") or [])
+        hit_paths = [str(h["path"]) for h in final_hit_list if h.get("path")]
+        now_us = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1_000_000)
+        fts_sections_by_path: dict[str, set[tuple[str, str]]] = {}
+        for fhit in fts_hits:
+            if fhit.section_keys:
+                fts_sections_by_path.setdefault(fhit.path, set()).update(fhit.section_keys)
+        section_refs: set[tuple[str, str]] = set()
+        for h in final_hit_list:
+            if h.get("source") == "trigger":
+                continue
+            hpath = str(h.get("path") or "")
+            if hpath and hpath in fts_sections_by_path:
+                section_refs.update(fts_sections_by_path[hpath])
         if hit_paths:
             try:
                 _ensure_notes_columns(conn)
-                now_us = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1_000_000)
                 conn.executemany(
                     "UPDATE notes SET last_access_us = MAX(COALESCE(last_access_us, 0), ?) WHERE path = ?",
                     [(now_us, p) for p in hit_paths],
@@ -682,7 +714,9 @@ def search_notes(
                 conn.commit()
             except Exception as exc:  # noqa: BLE001
                 _logger.debug("search_notes failed to update last_access_us (ignored): %s", exc)
-        return result
+    if section_refs:
+        touch_sections_access(config, section_refs, now_us=now_us)
+    return result
 
 
 def filter_hits_for_inject(result: dict[str, Any], min_score: float) -> dict[str, Any]:

@@ -1770,6 +1770,8 @@ def validate_and_apply_batch(
     touched_project = False
     op_records: list[dict[str, Any]] = []
     post_write_hashes: dict[str, str] = {}
+    # 写入改动登记：rel -> (写入前正文, 写入后正文)，收尾时据此刷新小节引用戳
+    written_pages: dict[str, tuple[str, str]] = {}
 
     with lock:
         # 写入前在 broker 写锁下复检租约权威性与所有目标文件哈希
@@ -2075,6 +2077,7 @@ def validate_and_apply_batch(
                     target.parent.mkdir(parents=True, exist_ok=True)
                     atomic_write_text(target, rendered)
                     post_write_hashes[rel] = sha256_text(rendered)
+                    written_pages[rel] = (existing or "", rendered)
                     touched_non_diary = True
 
                 elif op_type == "project_update":
@@ -2148,6 +2151,7 @@ def validate_and_apply_batch(
                     target.parent.mkdir(parents=True, exist_ok=True)
                     atomic_write_text(target, merged)
                     post_write_hashes[rel] = sha256_text(merged)
+                    written_pages[rel] = (existing or "", merged)
                     touched_non_diary = True
                     touched_project = True
 
@@ -2216,6 +2220,25 @@ def validate_and_apply_batch(
             if touched_non_diary:
                 reindex(config)
                 reindexed = True
+
+            if written_pages:
+                # 复盘写入算「被引用」：正文有变化的小节同时推进 last_ref_us / last_update_us，
+                # 否则刚写进去的内容会因为「很久没被检索」被 14 天时效退役。
+                try:
+                    from agentbrain.index import section_snapshot, touch_sections_access
+
+                    changed_refs: list[tuple[str, str]] = []
+                    for writ_rel, (before_text, after_text) in written_pages.items():
+                        stem = Path(writ_rel).stem
+                        snap_before = section_snapshot(before_text, stem)
+                        snap_after = section_snapshot(after_text, stem)
+                        for sec_key, sec_val in snap_after.items():
+                            if snap_before.get(sec_key) != sec_val:
+                                changed_refs.append((writ_rel, sec_key))
+                    if changed_refs:
+                        touch_sections_access(config, changed_refs, as_update=True)
+                except Exception:  # noqa: BLE001
+                    pass
         except OSError as exc:
             if applied_count > 0:
                 msg = (
