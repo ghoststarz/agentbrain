@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import inspect
 import json
 import logging
@@ -50,6 +51,53 @@ from agentbrain.section_audit import run_section_audit
 
 _EXCLUDED_CONTEXT_PREFIXES = ("30_Diary/", "30_Diary\\", "SOUL.md", "USER.md", "RULES.md")
 _LOGGER = logging.getLogger(__name__)
+
+_WEEKDAY_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+# 时段边界：(起始小时, 结束小时(不含), 名称)；按系统本地时区判定
+_PERIOD_BOUNDS = (
+    (0, 5, "凌晨"),
+    (5, 8, "清晨"),
+    (8, 11, "上午"),
+    (11, 13, "中午"),
+    (13, 17, "下午"),
+    (17, 19, "傍晚"),
+    (19, 23, "晚上"),
+    (23, 24, "深夜"),
+)
+
+
+def time_period(hour: int) -> str:
+    """把 0–23 的小时映射成中文时段（模型据此决定「早上/下午/夜里」的口径）。"""
+    h = int(hour) % 24
+    for lo, hi, name in _PERIOD_BOUNDS:
+        if lo <= h < hi:
+            return name
+    return ""
+
+
+def format_local_now(now: dt.datetime | None = None) -> str:
+    """注入 prompt 的本地时钟行，例如 `now=2026-11-29 17:05 周六 时段=傍晚`。
+
+    `now` 缺省取当前 UTC 时刻再转本机时区；传入的 naive/带时区值都会被转成本地时区。
+    """
+    moment = now or dt.datetime.now(dt.timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=dt.timezone.utc)
+    local = moment.astimezone()
+    return (
+        f"now={local.strftime('%Y-%m-%d %H:%M')} "
+        f"{_WEEKDAY_CN[local.weekday()]} 时段={time_period(local.hour)}"
+    )
+
+
+def format_local_sent_at(occurred_at_us: int | None) -> str:
+    """事件发送时刻（本地时区）→ `MM-DD HH:MM:SS`；非法值返回空串。"""
+    try:
+        stamp = dt.datetime.fromtimestamp(int(occurred_at_us) / 1_000_000)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
+    return stamp.strftime("%m-%d %H:%M:%S")
+
 
 
 def _system_prompt(
@@ -538,9 +586,11 @@ def _format_event_block(
         if safe_meta:
             meta_part = f" meta={json.dumps(safe_meta, ensure_ascii=False)}"
     source_ref = f"{ev.client}:{ev.session_id}:{ev.event_id}"
+    sent_at = format_local_sent_at(ev.occurred_at_us)
+    sent_part = f" sent_at={sent_at}" if sent_at else ""
     header = (
         f"[source_ref={source_ref} event_id={ev.event_id} kind={ev.event_kind} client={ev.client} "
-        f"session={ev.session_id} occurred_at={ev.occurred_at_utc} turn_seq={ev.turn_seq}{meta_part}]"
+        f"session={ev.session_id} occurred_at={ev.occurred_at_utc}{sent_part} turn_seq={ev.turn_seq}{meta_part}]"
     )
     if notice_only:
         return f"{header}\n[系统通知，仅参考]\n{safe_content}"
@@ -695,6 +745,7 @@ def segment_job_prompts_with_snapshots(
     header = (
         f"job_id={job.job_id} job_type={job.job_type} idempotency_key={job.idempotency_key} "
         f"window_id={job.window_id or ''} hot_max_chars={config.memory.hot_max_chars}\n"
+        f"{format_local_now()}\n"
     )
     context_budget = min(max_ctx // 3, 6000)
     existing_ctx, snapshot_hashes = _collect_existing_context(config, ordered_events, context_budget)
