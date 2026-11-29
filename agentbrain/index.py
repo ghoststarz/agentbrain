@@ -223,6 +223,8 @@ def init_db(config: AppConfig) -> Path:
 # 50_Inbox/new：已下线功能的遗留安全护栏，防止旧目录或外部误放的未审卡片参与检索与注入。
 # 90_Archive：已退役的内容。保留是为了"不硬删"，但它的语义就是不该再被检索到。
 NEVER_INDEX_DIRS = ("30_Diary", "40_Sessions", "50_Inbox/new", "90_Archive")
+# 单文件级排除：BOX.md 是与他交换东西的盒子，含「保险柜」私密段，整篇不进索引、不进检索。
+NEVER_INDEX_FILES = ("20_LongTerm/Entities/BOX.md",)
 
 
 def _iter_profile_markdowns(profile_dir: Path) -> list[Path]:
@@ -237,6 +239,8 @@ def _iter_profile_markdowns(profile_dir: Path) -> list[Path]:
             continue
         rel = "/".join(rel_parts)
         if any(rel == d or rel.startswith(d + "/") for d in NEVER_INDEX_DIRS):
+            continue
+        if rel in NEVER_INDEX_FILES:
             continue
         files.append(p)
     return files

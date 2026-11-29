@@ -26,6 +26,7 @@ from agentbrain.diary import (
 from agentbrain.handoff import handoff_path, read_handoff, upsert_handoff
 from agentbrain.index import reindex
 from agentbrain.proactive import ClaimedJob, LeaseMismatchError, ProactiveStore, StoredEvent
+from agentbrain.box import BOX_REL, DEFAULT_BOX_TEXT, append_outbox, box_path, mark_received
 from agentbrain.proactive_clock import Clock, SystemClock, ensure_utc
 from agentbrain.retrieve import search_notes
 
@@ -38,6 +39,9 @@ ALLOWED_OP_TYPES = frozenset({
     "hot_update",
     "handoff_upsert",
     "diary_append",
+    # BOX.md（与他交换小东西的盒子）：收件打勾、发件追加；保险柜永不读写
+    "box_send",
+    "box_receive",
 })
 
 _LONGTERM_DIRS: dict[str, str] = {
@@ -78,6 +82,9 @@ MAX_LONGTERM_CHARS = 16000
 MAX_PROJECT_MANAGED_CHARS = 8000
 MAX_HANDOFF_SUMMARY_CHARS = 2000
 MAX_DIARY_CHARS = 4000
+# BOX.md 单条：内容不要太长，那是「小纸条」不是正文
+MAX_BOX_ITEM_CHARS = 300
+MAX_BOX_NOTE_CHARS = 120
 MAX_SOURCE_REFS = 40
 MAX_DEPRECATED_LINES = 2
 MAX_DEPRECATED_SNIPPET_CHARS = 200
@@ -1148,6 +1155,15 @@ def _regenerate_project_overview(config: AppConfig) -> Path | None:
     return overview_path
 
 
+def _resolve_box_date(op: dict[str, Any], clock: Any) -> str:
+    """BOX 条目日期：优先用显式 event_date（YYYY-MM-DD），否则取本地今天。"""
+    raw = str(op.get("event_date") or "").strip()
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", raw)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    return clock.to_local(clock.now_utc()).strftime("%Y-%m-%d")
+
+
 def _resolve_diary_datetime(
     op: dict[str, Any],
     job: ClaimedJob,
@@ -1332,6 +1348,12 @@ def _derive_dedupe_key(op: dict[str, Any]) -> str:
         summary_val = _normalize_summary(op.get("summary"))
         suffix = f":sm:{sha256_text(summary_val)[:8]}" if summary_val else ""
         return f"project:{project}:{block_hash}{suffix}"
+    if op_type == "box_send":
+        body = sha256_text(" ".join(str(op.get("content") or "").split()))[:16]
+        return f"box:send:{op.get('_resolved_date') or ''}:{body}"
+    if op_type == "box_receive":
+        idx = ",".join(str(int(i)) for i in (op.get("indexes") or []) if str(i).strip().isdigit())
+        return f"box:recv:{op.get('_resolved_date') or ''}:{idx}"
     if op_type == "hot_update":
         return f"hot:{sha256_text(str(op.get('content') or '').strip())[:16]}"
     if op_type == "handoff_upsert":
@@ -1745,6 +1767,38 @@ def validate_and_apply_batch(
             op["_diary_slot"] = diary_slot_counts.get(slot_key, 0)
             diary_slot_counts[slot_key] = op["_diary_slot"] + 1
 
+        elif op_type == "box_send":
+            body = " ".join(str(op.get("content") or "").split())
+            if not body:
+                raise BatchValidationError(f"operation[{idx}] box_send 缺少 content")
+            if len(body) > MAX_BOX_ITEM_CHARS:
+                raise BatchValidationError(
+                    f"operation[{idx}] box_send 超出字符上限 ({len(body)} > {MAX_BOX_ITEM_CHARS})"
+                )
+            op["content"] = body
+            op["_resolved_date"] = _resolve_box_date(op, eff_clock)
+            op["_resolved_rel"] = BOX_REL
+
+        elif op_type == "box_receive":
+            raw_indexes = op.get("indexes")
+            if isinstance(raw_indexes, (int, str)):
+                raw_indexes = [raw_indexes]
+            indexes: list[int] = []
+            for item in raw_indexes or []:
+                try:
+                    value = int(item)
+                except (TypeError, ValueError):
+                    continue
+                if value not in indexes:
+                    indexes.append(value)
+            if not indexes:
+                raise BatchValidationError(f"operation[{idx}] box_receive 缺少 indexes")
+            note = " ".join(str(op.get("note") or "").split())[:MAX_BOX_NOTE_CHARS]
+            op["indexes"] = indexes
+            op["note"] = note
+            op["_resolved_date"] = _resolve_box_date(op, eff_clock)
+            op["_resolved_rel"] = BOX_REL
+
         dedupe_key = _derive_dedupe_key(op)
         op_id = str(op.get("op_id") or "").strip() or _derive_op_id(job, segment_index, op_type, dedupe_key)
         op["_op_id"] = op_id
@@ -2085,6 +2139,28 @@ def validate_and_apply_batch(
                     atomic_write_text(target, rendered)
                     post_write_hashes[rel] = sha256_text(rendered)
                     written_pages[rel] = (existing or "", rendered)
+                    touched_non_diary = True
+
+                elif op_type in ("box_send", "box_receive"):
+                    # BOX.md 是「交换盒」：只动收件/发件两节，保险柜一个字节都不碰
+                    box_file = box_path(config.profile_dir)
+                    existing_box = box_file.read_text(encoding="utf-8") if box_file.is_file() else DEFAULT_BOX_TEXT
+                    if op_type == "box_send":
+                        rendered = append_outbox(existing_box, op["content"], op["_resolved_date"])
+                    else:
+                        rendered, _picked = mark_received(
+                            existing_box,
+                            list(op["indexes"]),
+                            str(op.get("note") or ""),
+                        )
+                    if rendered == existing_box:
+                        skipped_dedupe += 1
+                        op_records.append({"op_id": op_id, "op_type": op_type, "status": "skipped_no_change"})
+                        continue
+                    box_file.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_write_text(box_file, rendered)
+                    post_write_hashes[rel] = sha256_text(rendered)
+                    written_pages[rel] = (existing_box, rendered)
                     touched_non_diary = True
 
                 elif op_type == "project_update":

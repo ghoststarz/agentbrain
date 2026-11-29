@@ -320,3 +320,81 @@ def test_entity_page_creation_is_blocked(tmp_path: Path) -> None:
         )
     entities = cfg.profile_dir / "20_LongTerm" / "Entities"
     assert sorted(p.name for p in entities.glob("*.md")) == []
+
+
+BOX_SEED = """---
+type: box
+title: BOX
+---
+
+# BOX
+
+### 收件
+
+- [ ] 2026-11-29 — 一只空的玻璃罐，罐口系着麻绳
+
+### 发件
+
+- [x] 2026-11-28 — 旧的一条
+
+### 保险柜
+
+- 2026-11-29 — 这句不许出现在任何地方
+"""
+
+
+def test_box_ops_receive_and_send_touch_only_mailbox(tmp_path: Path) -> None:
+    """box_receive 打勾写去向、box_send 追加，保险柜与其它板块一字不动；BOX.md 不进索引。"""
+    tz = dt.timezone(dt.timedelta(hours=8))
+    clock = ManualClock(dt.datetime(2026, 11, 29, 22, 0, tzinfo=dt.timezone.utc), tz=tz)
+    cfg = _make_cfg(tmp_path)
+    store = ProactiveStore.from_app_config(cfg, clock=clock)
+    for i in range(1, 6):
+        store.ingest_event(client="hermes", session_id="s-box", event_id=f"bx-{i}", content=f"turn {i}")
+    job = store.claim_job("w-box")
+    assert job is not None
+    events = store.get_job_events(job.job_id)
+
+    box = cfg.profile_dir / "20_LongTerm" / "Entities" / "BOX.md"
+    box.parent.mkdir(parents=True, exist_ok=True)
+    box.write_text(BOX_SEED, encoding="utf-8")
+
+    res = validate_and_apply_batch(
+        cfg,
+        store,
+        job,
+        events,
+        {
+            "outcome": "operations",
+            "operations": [
+                {
+                    "op_type": "box_receive",
+                    "indexes": [1],
+                    "note": "放在窗台第三个罐子里",
+                    "source_refs": ["bx-1"],
+                },
+                {
+                    "op_type": "box_send",
+                    "content": "今晚窗外的风把塑料袋吹得像在走路。",
+                    "event_date": "2026-11-29",
+                    "source_refs": ["bx-2"],
+                },
+            ],
+        },
+        clock=clock,
+    )
+    assert res.applied_count == 2
+    text = box.read_text(encoding="utf-8")
+    assert "- [x] 2026-11-29 — 一只空的玻璃罐，罐口系着麻绳 · 放在窗台第三个罐子里" in text
+    assert "- [ ] 2026-11-29 — 今晚窗外的风把塑料袋吹得像在走路。" in text
+    # 保险柜逐字不变
+    assert BOX_SEED.split("### 保险柜", 1)[1] == text.split("### 保险柜", 1)[1]
+
+    # BOX.md 不进索引（含保险柜段，整篇排除）
+    from agentbrain.index import reindex
+    from agentbrain.index import connect_db
+
+    reindex(cfg)
+    with connect_db(cfg.broker.db_path) as conn:
+        paths = [r["path"] for r in conn.execute("SELECT path FROM notes")]
+    assert "20_LongTerm/Entities/BOX.md" not in paths

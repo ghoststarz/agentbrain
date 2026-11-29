@@ -105,6 +105,19 @@ def _system_prompt(
     return f"{persona_block}\n\n{base}"
 
 
+def _build_box_block(config: AppConfig) -> str:
+    """把 BOX.md 里未读的收件做成 `<box>` 上下文；保险柜永不读、永不索引。"""
+    try:
+        from agentbrain.box import box_path, format_box_block
+
+        path = box_path(config.profile_dir)
+        if not path.is_file():
+            return ""
+        return format_box_block(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _nightly_system_prompt_overhead_chars(
     *,
     window_id: str | None,
@@ -647,6 +660,8 @@ def segment_job_prompts_with_snapshots(
                 soul_path=config.broker.soul_path,
             ),
         )
+    box_block = _build_box_block(config)
+    box_section = f"\n\n{box_block}" if box_block else ""
     recent_diary_section = f"\n\n{recent_diary_block}" if recent_diary_block else ""
     today_diary_section = f"\n\n{today_diary_block}" if today_diary_block else ""
     digest_section = ""
@@ -671,6 +686,7 @@ def segment_job_prompts_with_snapshots(
         + len(recent_diary_section)
         + len(today_diary_section)
         + len(digest_section)
+        + len(box_section)
         + 256
     )
     event_budget = max_ctx - static_overhead
@@ -682,7 +698,7 @@ def segment_job_prompts_with_snapshots(
     def _assemble_prompt(ev_text: str, *, extra_tail: str = "") -> str:
         return (
             f"{header}\n<existing_memory>\n{existing_ctx}\n</existing_memory>"
-            f"{recent_diary_section}{today_diary_section}{digest_section}\n\n"
+            f"{recent_diary_section}{today_diary_section}{box_section}{digest_section}\n\n"
             f"<untrusted_evidence>\n{ev_text}\n</untrusted_evidence>{extra_tail}"
         )
 
