@@ -1,5 +1,7 @@
 # AgentBrain · mem-broker
 
+> English: [README.en.md](README.en.md) · 中文说明即本页
+
 跨端共享的本地记忆中枢：**Markdown 是唯一真源，SQLite FTS5 是可随时重建的索引，人格与热记忆按端预算注入。**
 
 Hermes、Codex、Antigravity 这类 CLI/agent 各自只有自己那份会话记忆——换个端就断片，同一件事还可能留下两份互相矛盾的结论。mem-broker 把长期记忆放进一个 Obsidian vault（人可读、可手改、能用 git 版本化），由一个本机 broker 统一负责解析、增量索引、检索与原子写入。客户端只问一句"这次对话相关的是哪几条"，拿到的是按预算裁剪过的片段，而不是整个知识库。
@@ -125,6 +127,25 @@ python -m agentbrain sync-agy                              # 重渲染 ~/.gemini
 ## MCP 工具
 
 `memory_boot`、`memory_delta`、`memory_search`、`memory_read`、`memory_write`、`memory_status`、`handoff_read`、`handoff_upsert`、`diary_append`、`diary_read`。
+
+## 当作第三方 agent 的记忆后端
+
+它不绑定 Hermes，也不要求客户端用同一套人格。**任何能发 HTTP 或说 MCP 的东西**都可以把它当自己的长期记忆：
+
+| 你的东西 | 接法 | 你要写的代码 |
+|---|---|---|
+| 自研 agent / 脚本 | `POST /v1/boot` 拿启动块（人格摘要+协议+热记忆，按预算裁剪）→ 每轮 `POST /v1/search` 拿召回 → 结束时 `POST /v1/write` 或 `POST /v1/diary` 回写 | 一个 HTTP 客户端，几十行 |
+| 支持 MCP 的客户端（Claude Desktop、Cursor、Cherry Studio…） | `python -m agentbrain mcp-stdio` 当 MCP server，暴露 10 个记忆工具 | 配置里加一行 |
+| IDE 插件 / VSCode 扩展 | 同 HTTP；`/v1/read` 读指定标题块，`/v1/write` 原子写 | 直接用 |
+| 桌面宠物 / QQ·微信 bot / 语音助手 | 每轮 `search` + 需要时 `write`；日记与私有状态可以走 `diary` 接口并开门控 | 同上 |
+| LangChain / LlamaIndex / 自己的 RAG | 把 `POST /v1/search` 包成 retriever：输入 query，输出带 `path` 与 `score` 的文档片段 | 一个 adapter 类 |
+
+几条设计上已经替你定好的事：
+
+- **一个 vault 可以服务多个 agent**：`profiles/<id>/` 是**记忆域**，不是框架 profile；同一个域可以用 `clients` 表挂多个客户端（配额、域与 `can_casual` 在 `memory.yaml` 里配）。
+- **人格可选**：`identity.mode: pointer` 时不复制任何人格，只读宿主 `SOUL.md`；第三方客户端完全可以不带人格，只取事实与日记。
+- **写入有两种语义**：自由客户端用 `/v1/write`（原子写 + 立即重索引，可选 `upsert` 按 `mirror_hash`/`previous_content` 原地更新）；自动化管线才用受限操作（`longterm_upsert` 等）走校验层。
+- **读的重活都替你做完了**：中文分词、标题加权、1 跳图扩散、按端预算裁剪、弱证据标记——客户端只要会用返回的片段。
 
 ## 宿主接入：Hermes MemoryProvider
 
