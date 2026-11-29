@@ -26,6 +26,7 @@ from agentbrain.config import (
     validate_proactive_worker_config,
 )
 from agentbrain.diary import (
+    diary_day_file,
     collect_recent_diary_context,
     collect_today_diary_entries,
     count_diary_entries_for_date,
@@ -103,6 +104,61 @@ def _system_prompt(
             addendum = addendum.replace("<窗口日期>", str(window_id))
         return f"{addendum}\n\n{persona_block}\n\n{base}"
     return f"{persona_block}\n\n{base}"
+
+
+_STATE_SLOT_TITLES = {
+    "状态.空间": "我的空间",
+    "状态.想添": "想添的东西",
+    "状态.念头": "攒着的念头",
+}
+_STATE_SLOT_MAX_CHARS = 320
+
+
+def _build_state_slots_block(config: AppConfig) -> str:
+    """把 STATE 里「空间 / 想添 / 念头」三节的现值注入复盘，让改写能接着上一版。"""
+    import re as _re
+
+    try:
+        path = config.profile_dir / "20_LongTerm" / "Entities" / "STATE.md"
+        if not path.is_file():
+            return ""
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+    bodies: dict[str, str] = {}
+    current_key: str | None = None
+    buf: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("### ") or stripped.startswith("## "):
+            if current_key and buf:
+                bodies[current_key] = "\n".join(buf).strip()
+            current_key, buf = None, []
+            continue
+        m = _re.match(r"^<!--\s*section_key:\s*(.+?)\s*-->$", stripped)
+        if m:
+            current_key = m.group(1).strip()
+            continue
+        if current_key:
+            buf.append(line)
+    if current_key and buf:
+        bodies[current_key] = "\n".join(buf).strip()
+
+    parts: list[str] = []
+    for key, label in _STATE_SLOT_TITLES.items():
+        body = bodies.get(key, "").strip()
+        if not body:
+            continue
+        # 「已废止」的旧版本不注入，避免把过时描述再喂回去
+        body = "\n".join(ln for ln in body.splitlines() if not ln.startswith("> 已废止"))
+        body = body.strip()
+        if len(body) > _STATE_SLOT_MAX_CHARS:
+            body = body[:_STATE_SLOT_MAX_CHARS].rstrip() + "…"
+        parts.append(f"【{label}】{body}")
+    if not parts:
+        return ""
+    return "<my_state>\n" + "\n".join(parts) + "\n</my_state>"
 
 
 def _build_box_block(config: AppConfig) -> str:
@@ -662,6 +718,8 @@ def segment_job_prompts_with_snapshots(
         )
     box_block = _build_box_block(config)
     box_section = f"\n\n{box_block}" if box_block else ""
+    state_block = _build_state_slots_block(config)
+    state_section = f"\n\n{state_block}" if state_block else ""
     recent_diary_section = f"\n\n{recent_diary_block}" if recent_diary_block else ""
     today_diary_section = f"\n\n{today_diary_block}" if today_diary_block else ""
     digest_section = ""
@@ -687,6 +745,7 @@ def segment_job_prompts_with_snapshots(
         + len(today_diary_section)
         + len(digest_section)
         + len(box_section)
+        + len(state_section)
         + 256
     )
     event_budget = max_ctx - static_overhead
@@ -698,7 +757,7 @@ def segment_job_prompts_with_snapshots(
     def _assemble_prompt(ev_text: str, *, extra_tail: str = "") -> str:
         return (
             f"{header}\n<existing_memory>\n{existing_ctx}\n</existing_memory>"
-            f"{recent_diary_section}{today_diary_section}{box_section}{digest_section}\n\n"
+            f"{recent_diary_section}{today_diary_section}{box_section}{state_section}{digest_section}\n\n"
             f"<untrusted_evidence>\n{ev_text}\n</untrusted_evidence>{extra_tail}"
         )
 
@@ -1373,8 +1432,8 @@ def process_claimed_job(
             raise NightlyMissingDiaryError(missing_final)
         if not dry_run and job.window_id:
             missing_disk: list[str] = []
-            pub_path = config.profile_dir / "30_Diary" / "Public" / f"{job.window_id}.md"
-            pri_path = config.profile_dir / "30_Diary" / "Private" / f"{job.window_id}.md"
+            pub_path = diary_day_file(config, "public", job.window_id)
+            pri_path = diary_day_file(config, "private", job.window_id)
             pub_lines = (
                 [ln for ln in pub_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip().startswith("- [")]
                 if pub_path.exists()

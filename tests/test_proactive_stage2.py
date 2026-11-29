@@ -600,7 +600,7 @@ def test_budget_segmentation_lease_concurrency_and_http_endpoints(tmp_path: Path
                 model_endpoint=srv.endpoint,
                 model_name="fake-gpt",
                 # 系统提示词开销约 3.2k 字（review_system 扩容后）：预算低于它时塞不下任何证据
-                model_max_context_chars=4600,
+                model_max_context_chars=5600,
                 max_payload_chars=1000,
             ),
         )

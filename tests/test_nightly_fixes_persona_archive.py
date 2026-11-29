@@ -106,7 +106,7 @@ def test_req1_oversized_event_splits_deterministically_without_raising(tmp_path:
             enabled=True,
             # 系统提示词开销约 2.2k 字，2400 的预算连一个分段都装不下；本用例要的是「超长事件确定性切分」
             # review_system 扩容后系统段约 3.2k 字；本用例要测的是超长事件切分，不是预算
-            model_max_context_chars=4600,
+            model_max_context_chars=5600,
             max_payload_chars=16000,
         ),
     )

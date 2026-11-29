@@ -15,8 +15,9 @@ Hermes、Codex、Antigravity 这类 CLI/agent 各自只有自己那份会话记�
 | 真源与索引分离 | Vault 里只有 Markdown。索引库、版本戳、审计、锁、日志全在 `%LOCALAPPDATA%/agentbrain/`，随时可删可重建，不进 vault、不进 git。 |
 | broker 是唯一中枢 | 各端不直接读写 vault 的索引结构，只走 HTTP / MCP。谁能读什么、注入多少预算，只在 broker 一处定义。 |
 | 中文用重叠二元组 | 不依赖 jieba 和外部词典：任意连续二字词（"幂等""幂等设计"）都确定性成词，没有版本漂移与冷加载开销。 |
-| 索引层排除，而不是接口层门控 | "能进检索"就等于"能进上下文"。日记与未审外来卡片在扫描阶段就被排除，不靠下游接口自觉。 |
+| 索引层排除，而不是接口层门控 | "能进检索"就等于"能进上下文"。日记、归档与 `BOX.md`（含私密「保险柜」段）在扫描阶段就被排除，不靠下游接口自觉。 |
 | 按端预算渲染 | 同一份记忆渲成 `boot` / `delta` / `prefetch` 三种块，每段有硬顶字数，超了先裁剪再注入。 |
+| 事实层收口成大类页 | `Facts/` 只留工作 / 日常 / 创意等少数几本，写入靠 `section_key` 在页内增删，细节下沉 ADR 与项目页——否则同一件事会在三个文件里各写一份。 |
 
 ## 架构走一遍
 
@@ -80,7 +81,10 @@ python -m agentbrain sync-agy                              # 重渲染 ~/.gemini
 | POST | `/v1/read` | 读整篇笔记或指定标题块 |
 | POST | `/v1/write` | 原子写入笔记并重新索引 |
 | POST | `/v1/handoff` | 读/写结构化接力卡 |
-| POST | `/v1/diary` | 公账/私账日记追加与读取 |
+| POST | `/v1/diary` | 公账/私账日记追加与读取（目录按 `diary.layout` 展开为 `<ledger>/<年>/<月>/<日期>.md`） |
+| POST | `/v1/note` | 记忆工具用的整篇读取（白名单只放 `20_LongTerm/` 与 `10_Working/`） |
+| POST | `/v1/review/status` · `/v1/review/tick` · `/v1/review/cli-event` | 主动整理的状态、手动 tick、CLI 参考事件投递 |
+| POST | `/v1/review/events` · `/v1/review/receipts/ack` · `/v1/notices/ack` | 事件入库、评审回执与同步冲突回执确认 |
 
 ## MCP 工具
 
@@ -129,15 +133,19 @@ agentbrain/            内核与服务
 ├── server.py          BrokerService + 标准库 HTTP 服务
 ├── mcp_server.py      MCP stdio 服务
 ├── acl.py             Bearer → client_id → domain
-├── diary.py           公/私账日记（gate 门控）
+├── diary.py           公/私账日记（gate 门控、flat / year_month 布局、同日与跨天去重）
+├── box.py             BOX.md 交换盒（收件打勾、发件追加、保险柜不参与）
 ├── handoff.py         接力卡（handoff.json）读写
 ├── agy_rules.py       渲染 ~/.gemini/GEMINI.md
-├── atomic.py          原子写 + 跨进程文件锁
+├── atomic.py          原子写 + 跨进程文件锁（Windows 占用时退避重试）
 ├── proactive.py       主动整理调度核心（事件/分块/窗口/租约）
+├── proactive_clock.py 本地时钟与时区换算
 ├── proactive_adapters.py  Hermes / agy IDE / CLI 事件适配器
 ├── proactive_hermes.py    Hermes 运行时发现与安全桥接调用
-├── proactive_worker.py    后台评审分段、模型路由与投影调度
-├── proactive_apply.py     受限操作校验与原子投影写入
+├── proactive_worker.py    后台评审分段、模型路由与提示词组装（含 `<box>` / `<my_state>` 注入）
+├── proactive_apply.py     受限操作校验与原子投影写入（含 entity 白名单、summary 保护）
+├── section_audit.py       夜间小节体检（粗筛 → 模型裁决 → 应用）
+├── conflicts.py       双机同步的确定性冲突裁决
 ├── proactive_runner.py    单写者耐久租约后台循环
 ├── integrations/      随包发布的桥接脚本（hermes_review_bridge.py）
 ├── serve.py           serve / mcp-stdio 子命令
@@ -153,24 +161,22 @@ scripts/               Windows 计划任务自愈脚本
 vault 侧约定（`<vault_root>/profiles/<profile>/`）：
 
 ```
-memory.yaml            记忆域策略
+memory.yaml            记忆域策略（含 diary.layout: flat | year_month）
 00_Identity/           USER.md 用户画像、RULES.md 跨端仲裁协议
 10_Working/            HOT.md 热记忆（硬顶字数）、.state/handoff.json 接力卡
-20_LongTerm/           Projects / Decisions / Facts / Entities / MOC
-30_Diary/              Public 公账、Private 私账（不进索引）
+20_LongTerm/           Projects / Decisions / Facts（大类页） / Entities（STATE.md 状态页、BOX.md 交换盒） / MOC
+30_Diary/              Public 公账、Private 私账（不进索引；year_month 布局为 2026/11/2026-11-29.md）
 ```
 
 ## 测试
 
 ```bash
 pip install -e ".[dev]"
-pytest -q                                                                 # 102 passed, 8 skipped（插件测试默认跳过）
-AGENTBRAIN_PLUGIN_PATH=integrations/hermes/agentbrain/__init__.py pytest -q  # 110 passed
+pytest -q                                                                 # 242 passed, 9 skipped（插件测试默认跳过）
+AGENTBRAIN_PLUGIN_PATH=integrations/hermes/agentbrain/__init__.py pytest -q  # 插件侧用例一并跑
 ```
 
-默认 102 项通过、8 项跳过——跳过的是 Hermes 插件侧的 prefetch 与 outbox 测试。把 `AGENTBRAIN_PLUGIN_PATH` 指向 [`integrations/hermes/agentbrain/__init__.py`](integrations/hermes/agentbrain/__init__.py) 后全部 110 项都会运行。
-
-其中一组是隔离性回归：日记写入后检索 0 命中、启动块不含日记、`reindex` 后笔记数不因日记增长。
+跳过的是 Hermes 插件侧需要宿主环境的用例。其中一组是隔离性回归：日记写入后检索 0 命中、启动块不含日记、`reindex` 后笔记数不因日记增长；另有 `BOX.md` 不进索引、保险柜段逐字不变、`entity` 页拒绝新建等护栏。
 
 ## 主动记忆整理（Proactive Review，默认关闭）
 
@@ -178,7 +184,8 @@ AGENTBRAIN_PLUGIN_PATH=integrations/hermes/agentbrain/__init__.py pytest -q  # 1
 
 - **默认复用 Hermes 框架路由**：通过随包发布的隔离桥接脚本（[`agentbrain/integrations/hermes_review_bridge.py`](agentbrain/integrations/hermes_review_bridge.py)）发现 Hermes 受管 Python（`installs/*/facts.json`），以 `HERMES_DISABLE_LAZY_INSTALLS=1`、无工具、纯结构化 JSON 模式调用 `agent.auxiliary_client.call_llm(task="background_review", ...)`，复用 `auxiliary.background_review` 或主 profile 模型与框架鉴权，无需额外配置端点或密钥（也保留可选 `model_backend: "openai_compatible"` 向后兼容）。
 - **多源基线采集**：支持 Hermes `agentbrain` 插件持久化 outbox、可选 `agy` IDE `transcript.jsonl` 增量扫描（首次默认从 EOF 建立基线，不追溯历史），以及 `review-cli-event`。
-- **受限安全投影**：只允许 `longterm_upsert` / `project_update` / `hot_update` / `handoff_upsert` / `diary_append` / `no_change`，禁止修改 `SOUL.md` / `USER.md` / `RULES.md` 与配置文件，并发冲突由 `expected_hash` 拦截，详情见 [`docs/proactive-stage2-handoff.md`](docs/proactive-stage2-handoff.md)。
+- **受限安全投影**：允许 `longterm_upsert` / `project_update` / `hot_update` / `handoff_upsert` / `diary_append` / `box_send` / `box_receive`；其中 `entity` 页默认关闭（`Entities/` 是白名单，只有 `Lily.md` 与 `STATE.md`，校验层直接拒绝新建），`state` 只写 `Entities/STATE.md` 的五个槽位（现在 / 这几天 / 空间 / 想添 / 念头）。禁止修改 `SOUL.md` / `USER.md` / `RULES.md` 与配置文件，并发冲突由 `expected_hash` 拦截，详情见 [`docs/proactive-stage2-handoff.md`](docs/proactive-stage2-handoff.md)。
+- **状态页与交换盒**：`Entities/STATE.md` 是 Lily 自己的生活状态（复盘五节），`Entities/BOX.md` 是与用户交换小东西的盒子（收件 / 发件 / 保险柜）——每次复盘把未读收件做成 `<box>` 注入、把三节生活描写做成 `<my_state>` 注入；整篇不进索引，保险柜既不进检索也不进复盘。
 - **提示词外置为 Markdown**：所有可调提示词放在 [`agentbrain/prompt_assets/`](agentbrain/prompt_assets/)，代码按 mtime 热读取——改完**不必重启** broker，下一次复盘就生效：
 
   | 文件 | 作用 |
@@ -186,25 +193,27 @@ AGENTBRAIN_PLUGIN_PATH=integrations/hermes/agentbrain/__init__.py pytest -q  # 1
   | `review_system.md` | 复盘主提示词（5 轮增量与 22:30 夜间**共用**） |
   | `review_nightly_addendum.md` | 夜间整轮追加要求（必须公账+私账） |
 | `review_nightly_segment.md` | 夜间多分段时的分段要求（只出 digest，不写日记） |
+| `review_nightly_work.md` / `review_nightly_diary.md` / `review_nightly_idle.md` | 证据过长时的工作/日记分路提示，以及空窗口日记提示 |
 | `review_repair.md` | 批量校验失败后的一次「只修格式」重试指令 |
 | `review_retry_compact.md` | 模型输出被截断时的重试指令 |
+| `section_audit.md` | 夜间小节体检（同一件事的两个小节合并） |
   | `agy_tool_rules.md` | 写进 agy `GEMINI.md` 的记忆工具规则（改后执行 `agentbrain sync-agy`） |
 
 ## 已知边界
 
 - Windows 优先：文件锁走 `msvcrt`，脚本是计划任务；POSIX 分支有实现但未实测。
-- 单人单机单 vault：没有冲突合并协议，两个 broker 同时写同一 vault 没有保护。跨机目前只做到「单写者 + 私有仓镜像」（`scripts/memory-sync.ps1`），笔记本只读；远程 broker 与写门控尚未实现。
+- 单人单 vault：两端都在写时靠确定性裁决兜底，`HOT.md` / `handoff.json` 仍可能「内容都在但语义打架」。私账与 `BOX.md` 保险柜段会以明文同步到第二台设备。
 - `integrations/hermes/agentbrain/` 只依赖 HTTP 契约，不 import broker 的包；契约变了必须两边一起改，这是唯一的耦合点。本机是通过目录联接（junction）把 profile 的 plugins 目录指到这里的，删掉仓库那份插件就会一起消失。
-- 已完成一次真实 Hermes 框架模型桥接调用（无记忆写入），并在本机启用采集、建立 IDE 历史尾随基线；真实五轮写入质量与 22:30 跨夜触发仍待持续验证。
-- Codex 侧接线已就位，但受其自身模型配置限制。
+- 已完成真实 Hermes 框架模型桥接调用，并在本机启用采集、5 轮与夜间复盘；复盘写入的真实质量仍在持续调。
 
-## 跨机镜像（单写者）
+## 跨机同步（双端自治）
 
-`scripts/memory-sync.ps1` 把 vault 的变更定期 `commit + push` 到私有仓库，供第二台机器只读拉取；
-`scripts/setup-memory-sync-task.ps1` 注册计划任务 `AgentBrainMemorySync`（每 10 分钟）。
+`scripts/memory-sync.ps1` 每 10 分钟跑一轮：`commit → fetch → pull --rebase → 冲突裁决（resolve-conflicts）→ reindex → push`。
+`scripts/setup-memory-sync-task.ps1` 注册计划任务 `AgentBrainMemorySync`，带登录触发与「错过补跑」。
 
-- 只做提交与推送，**不做自动 pull**——写者唯一，pull 只会在从机上覆盖未提交改动。
-- 推送失败只记日志，本地提交保留，下次触发补推。
+- 两端各跑完整 broker（各自索引、各自跑 5 轮复盘），所以是**双写者**：冲突由 `conflicts.py` 的确定性规则裁决（日记 union、handoff 按 task_key 取新、HOT 段落并集、同号笔记远端优先、兜不住的整份备份到 `90_Archive/_conflicts/`），不调用模型。
+- 机器差异走 `memory.local.yaml`（例如笔记本 `proactive.nightly_enabled: false`），vault 里的 `memory.yaml` 两端共享。
+- 推送被拒说明另一台先推了：rebase 后重试，最长拖到下一轮（10 分钟）。
 - 脚本必须存成 UTF-8 **with BOM**：Windows PowerShell 5.1 按 ANSI 读无 BOM 文件，中文注释会把语法拆坏。
 - 建任务用 `schtasks.exe`，别用 `Register-ScheduledTask`（非管理员账户会 `Access Denied 0x80070005`）。
 - 任务动作要经 `wscript.exe` 跑 `memory-sync-hidden.vbs`：直接起 `powershell.exe` 时 `-WindowStyle Hidden` 拦不住控制台窗口，会每 10 分钟闪一次黑框。

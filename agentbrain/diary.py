@@ -27,6 +27,31 @@ def _ledger_dir(config: AppConfig, ledger: str) -> Path:
     raise ValueError(f"不支持的 ledger 类型: {ledger!r}（仅支持 public / private）")
 
 
+def diary_rel_path(config: AppConfig, ledger: str, date_str: str) -> str:
+    """按 ``diary.layout`` 生成相对 profile 的日记路径（flat | year_month）。"""
+    normalized = str(ledger or "").strip().lower()
+    sub = "Public" if normalized == "public" else "Private"
+    layout = str(getattr(config.memory, "diary_layout", "flat")).strip().lower()
+    if layout == "year_month":
+        year, month = date_str[:4], date_str[5:7]
+        return f"30_Diary/{sub}/{year}/{month}/{date_str}.md"
+    return f"30_Diary/{sub}/{date_str}.md"
+
+
+def diary_day_file(config: AppConfig, ledger: str, date_str: str) -> Path:
+    """某一天的日记文件路径（自动按布局展开）。"""
+    return config.profile_dir / diary_rel_path(config, ledger, date_str)
+
+
+def iter_diary_files(config: AppConfig, ledger: str) -> list[Path]:
+    """该账本下所有日记文件，按日期（文件名）新→旧；兼容两种布局混放。"""
+    base = _ledger_dir(config, ledger)
+    if not base.exists() or base.is_symlink():
+        return []
+    files = [p for p in base.rglob("*.md") if p.is_file() and not p.is_symlink()]
+    return sorted(files, key=lambda p: p.stem, reverse=True)
+
+
 def normalize_diary_author(raw: str) -> str:
     """日记署名只允许 hermes / antigravity 两种来源。
 
@@ -151,9 +176,8 @@ def append_diary(
     date_str = cur.strftime("%Y-%m-%d")
     time_str = cur.strftime("%H:%M:%S")
 
-    target_dir = _ledger_dir(config, clean_ledger)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target_file = target_dir / f"{date_str}.md"
+    target_file = diary_day_file(config, clean_ledger, date_str)
+    target_file.parent.mkdir(parents=True, exist_ok=True)
 
     existing: str | None = None
     existing_entries: list[str] = []
@@ -171,6 +195,38 @@ def append_diary(
             "date": date_str,
             "path": str(target_file),
         }
+
+    # 跨天去重：昨天/前天写过的事，今天再写一遍只会变成重复归纳。
+    # 阈值比同天略高，避免把「同一件事有新进展」误判成重复。
+    cross_days = max(0, int(getattr(config.memory.proactive, "nightly_recent_diary_days", 3)))
+    cross_threshold = min(0.9, dedupe_threshold + 0.15)
+    if cross_days > 0:
+        recent_bodies: list[str] = []
+        for other in iter_diary_files(config, clean_ledger):
+            if other.stem == date_str:
+                continue
+            try:
+                other_date = dt.date.fromisoformat(other.stem)
+            except ValueError:
+                continue
+            if other_date >= cur.date() or (cur.date() - other_date).days > cross_days:
+                continue
+            try:
+                recent_bodies.extend(
+                    _extract_diary_entry_bodies(other.read_text(encoding="utf-8", errors="replace"))
+                )
+            except OSError:
+                continue
+        if recent_bodies and _is_near_duplicate(recent_bodies, clean_content, threshold=cross_threshold):
+            return {
+                "ok": True,
+                "skipped_duplicate": True,
+                "skipped_duplicate_scope": "recent_days",
+                "ledger": clean_ledger,
+                "kind": clean_kind,
+                "date": date_str,
+                "path": str(target_file),
+            }
 
     max_entries = int(getattr(config.memory.proactive, "diary_max_entries_per_day", 0))
     if max_entries > 0 and len(existing_entries) >= max_entries:
@@ -213,9 +269,8 @@ def today_diary_status(config: AppConfig, ledger: str = "public") -> dict[str, A
     变成「机制里一直在提示」。正文永远不进上下文，日记仍排除在检索索引之外。
     """
     clean_ledger = str(ledger or "").strip().lower()
-    target_dir = _ledger_dir(config, clean_ledger)
     today = dt.date.today().isoformat()
-    today_file = target_dir / f"{today}.md"
+    today_file = diary_day_file(config, clean_ledger, today)
 
     status: dict[str, Any] = {
         "ledger": clean_ledger,
@@ -265,7 +320,7 @@ def read_diary(
     if not target_dir.exists():
         return {"ledger": clean_ledger, "gate": config.memory.diary_gate, "entries": []}
 
-    md_files = sorted(target_dir.glob("*.md"), key=lambda p: p.stem, reverse=True)[:days]
+    md_files = iter_diary_files(config, clean_ledger)[:days]
     entries: list[dict[str, str]] = []
     for f in md_files:
         entries.append(
@@ -316,7 +371,7 @@ def collect_recent_diary_context(
         target_dir = _ledger_dir(config, ledger)
         if not target_dir.exists() or target_dir.is_symlink():
             continue
-        for md in sorted(target_dir.glob("*.md")):
+        for md in sorted(iter_diary_files(config, ledger), key=lambda p: p.stem):
             if md.is_symlink():
                 continue
             try:
@@ -380,7 +435,7 @@ def count_diary_entries_for_date(
     target_dir = _ledger_dir(config, ledger)
     if not target_dir.exists() or target_dir.is_symlink():
         return 0
-    md = target_dir / f"{date_str}.md"
+    md = diary_day_file(config, ledger, date_str)
     if not md.exists() or md.is_symlink():
         return 0
     try:
@@ -462,7 +517,7 @@ def collect_today_diary_entries(
         target_dir = _ledger_dir(config, ledger)
         if not target_dir.exists() or target_dir.is_symlink():
             continue
-        md = target_dir / f"{date_str}.md"
+        md = diary_day_file(config, ledger, date_str)
         if not md.exists() or md.is_symlink():
             continue
         try:

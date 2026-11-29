@@ -226,6 +226,8 @@ class MemoryConfig:
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
     hot_max_chars: int = 1500
     diary_gate: bool = False
+    # 日记目录布局：flat（30_Diary/Public/2026-11-29.md）或 year_month（30_Diary/Public/2026/11/2026-11-29.md）
+    diary_layout: str = "flat"
     proactive: ProactiveConfig = field(default_factory=ProactiveConfig)
 
 
@@ -343,6 +345,11 @@ def load_memory_config(
     identity_raw = raw.get("identity") or {}
     working_raw = raw.get("working") or {}
     diary_raw = raw.get("diary") or {}
+    diary_layout = str(diary_raw.get("layout") or "flat").strip().lower()
+    if diary_layout not in ("flat", "year_month"):
+        raise ProactiveConfigError(
+            f"memory.yaml 的 diary.layout 只能是 flat / year_month，收到: {diary_layout!r}"
+        )
     proactive_raw = raw.get("proactive")
     if proactive_raw is None:
         proactive_raw = {}
@@ -477,6 +484,7 @@ def load_memory_config(
         retrieval=retrieval,
         hot_max_chars=int(working_raw.get("hot_max_chars", 1500)),
         diary_gate=bool(diary_raw.get("gate", False)),
+        diary_layout=diary_layout,
         proactive=proactive,
     )
     return memory, mem_path

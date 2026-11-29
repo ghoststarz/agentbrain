@@ -19,6 +19,8 @@ from agentbrain.config import AppConfig
 from agentbrain.diary import (
     DiaryGateError,
     append_diary,
+    diary_day_file,
+    diary_rel_path,
     normalize_diary_author,
     normalize_diary_kind,
     strip_wander_prefix,
@@ -1237,8 +1239,7 @@ def _diary_contains_exact_entry(
     kind: str = "daily",
 ) -> bool:
     """精确行正文比对（绝不使用子串匹配），用于崩溃恢复幂等。"""
-    sub = "Public" if ledger == "public" else "Private"
-    target = config.profile_dir / "30_Diary" / sub / f"{date_str}.md"
+    target = diary_day_file(config, ledger, date_str)
     if not target.exists():
         return False
     norm_new = _diary_entry_body(content, kind=kind)
@@ -1755,7 +1756,7 @@ def validate_and_apply_batch(
                 raise DiaryGateError("private diary gate is enabled")
             target_dt = _resolve_diary_datetime(op, job, matched_events, eff_clock, config=config)
             date_str = target_dt.strftime("%Y-%m-%d")
-            rel = f"30_Diary/{'Public' if ledger == 'public' else 'Private'}/{date_str}.md"
+            rel = diary_rel_path(config, ledger, date_str)
             _assert_no_symlink_escape(config, rel)
             op["ledger"] = ledger
             op["content"] = content
