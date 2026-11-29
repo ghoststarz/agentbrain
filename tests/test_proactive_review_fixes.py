@@ -650,7 +650,8 @@ def test_disabled_endpoints_cli_runner_status_poll_interval_and_outbox_redaction
     assert "sk-1234567890" not in (st["runner"]["last_error"] or "")
 
     # Outbox redacts secrets before persistence
-    plugin_path = Path("E:/Code/mem-broker/integrations/hermes/agentbrain/__init__.py")
+    plugin_path = Path(__file__).resolve().parents[1] / "integrations" / "hermes" / "agentbrain" / "__init__.py"
+    assert plugin_path.is_file(), plugin_path
     spec = importlib.util.spec_from_file_location("agentbrain_plugin_test_mod", plugin_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

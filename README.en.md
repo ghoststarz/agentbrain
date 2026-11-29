@@ -50,7 +50,7 @@ One line: **a shared, readable, editable memory for a fleet of AI clients** — 
 
 | Decision | Why |
 |---|---|
-| Source of truth separated from index | The vault holds only Markdown. Index DB, revision stamps, audit, locks and logs live in `%LOCALAPPDATA%/agentbrain/`, deletable and rebuildable, never in the vault or git. |
+| Source of truth separated from index | The vault holds only Markdown. Index DB, revision stamps, audit, locks and logs live in the runtime root (`AGENTBRAIN_HOME`, else `%LOCALAPPDATA%/agentbrain` on Windows, else `${XDG_DATA_HOME:-~/.local/share}/agentbrain`), deletable and rebuildable, never in the vault or git. |
 | One broker as the only hub | Clients never touch the index directly, they speak HTTP / MCP. Who reads what and how much budget each client gets is defined in one place. |
 | Overlapping bigrams for Chinese | No jieba, no dictionary versions to drift: any two-character run is a deterministic token, so "幂等" or "幂等设计" both match. |
 | Exclusion at the index layer | "Retrievable" means "reachable from the context". Diaries, archive and `BOX.md` (which holds a private safe) are skipped during scanning, not gated downstream. |
@@ -79,8 +79,11 @@ pip install -e ".[dev]"
 Two config files, both outside the vault:
 
 ```bash
-# 1) machine config: vault root, SOUL pointer, runtime dirs
-cp examples/broker.yaml.example "$LOCALAPPDATA/agentbrain/broker.yaml"
+# 1) machine config: vault root + optional persona pointer; runtime dirs have cross-platform defaults
+RUNTIME_ROOT="${AGENTBRAIN_HOME:-${LOCALAPPDATA:-${XDG_DATA_HOME:-$HOME/.local/share}}/agentbrain}"
+mkdir -p "$RUNTIME_ROOT"
+cp examples/broker.yaml.example "$RUNTIME_ROOT/broker.yaml"
+#    then edit vault_root only — no absolute index_dir / state_dir paths needed
 # 2) memory domain policy: ACL, injection budgets, retrieval params
 cp examples/memory.yaml.example "<vault_root>/profiles/<profile>/memory.yaml"
 ```
@@ -103,7 +106,7 @@ python -m agentbrain mcp-stdio --client-id codex           # MCP over stdio
 python -m agentbrain sync-agy                              # re-render ~/.gemini/GEMINI.md
 ```
 
-Paths can be overridden with `AGENTBRAIN_BROKER_CONFIG`, `AGENTBRAIN_TOKENS_PATH`, `AGENTBRAIN_CLIENT_ID` / `AGENTBRAIN_TOKEN`.
+Paths can be overridden with `AGENTBRAIN_HOME`, `AGENTBRAIN_BROKER_CONFIG`, `AGENTBRAIN_TOKENS_PATH`, `AGENTBRAIN_CLIENT_ID` / `AGENTBRAIN_TOKEN`.
 
 ## HTTP API
 

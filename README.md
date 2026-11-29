@@ -50,7 +50,7 @@ Hermes、Codex、Antigravity 这类 CLI/agent 各自只有自己那份会话记�
 
 | 决定 | 理由 |
 |---|---|
-| 真源与索引分离 | Vault 里只有 Markdown。索引库、版本戳、审计、锁、日志全在 `%LOCALAPPDATA%/agentbrain/`，随时可删可重建，不进 vault、不进 git。 |
+| 真源与索引分离 | Vault 里只有 Markdown。索引库、版本戳、审计、锁、日志全在运行时目录（`AGENTBRAIN_HOME`，否则 Windows 的 `%LOCALAPPDATA%/agentbrain`，否则 POSIX 的 `${XDG_DATA_HOME:-~/.local/share}/agentbrain`），随时可删可重建，不进 vault、不进 git。 |
 | broker 是唯一中枢 | 各端不直接读写 vault 的索引结构，只走 HTTP / MCP。谁能读什么、注入多少预算，只在 broker 一处定义。 |
 | 中文用重叠二元组 | 不依赖 jieba 和外部词典：任意连续二字词（"幂等""幂等设计"）都确定性成词，没有版本漂移与冷加载开销。 |
 | 索引层排除，而不是接口层门控 | "能进检索"就等于"能进上下文"。日记、归档与 `BOX.md`（含私密「保险柜」段）在扫描阶段就被排除，不靠下游接口自觉。 |
@@ -79,8 +79,11 @@ pip install -e ".[dev]"
 两份配置，都在 vault 之外：
 
 ```bash
-# 1) 机器配置：vault 根、SOUL 指针、运行时目录
-cp examples/broker.yaml.example "$LOCALAPPDATA/agentbrain/broker.yaml"
+# 1) 机器配置：vault 根 + 可选人格指针；运行时目录可省略（走跨平台默认值）
+RUNTIME_ROOT="${AGENTBRAIN_HOME:-${LOCALAPPDATA:-${XDG_DATA_HOME:-$HOME/.local/share}}/agentbrain}"
+mkdir -p "$RUNTIME_ROOT"
+cp examples/broker.yaml.example "$RUNTIME_ROOT/broker.yaml"
+#    然后只改 vault_root —— 不需要写 index_dir / state_dir 这类绝对路径
 # 2) 记忆域策略：ACL、注入预算、检索参数
 cp examples/memory.yaml.example "<vault_root>/profiles/<profile>/memory.yaml"
 ```
@@ -103,7 +106,7 @@ python -m agentbrain mcp-stdio --client-id codex           # MCP over stdio
 python -m agentbrain sync-agy                              # 重渲染 ~/.gemini/GEMINI.md
 ```
 
-配置路径可用环境变量覆盖：`AGENTBRAIN_BROKER_CONFIG`（broker.yaml）、`AGENTBRAIN_TOKENS_PATH`（tokens.json）、`AGENTBRAIN_CLIENT_ID` / `AGENTBRAIN_TOKEN`（stdio 进程身份）。
+配置路径可用环境变量覆盖：`AGENTBRAIN_HOME`（运行时目录根）、`AGENTBRAIN_BROKER_CONFIG`（broker.yaml）、`AGENTBRAIN_TOKENS_PATH`（tokens.json）、`AGENTBRAIN_CLIENT_ID` / `AGENTBRAIN_TOKEN`（stdio 进程身份）。
 
 ## HTTP API
 

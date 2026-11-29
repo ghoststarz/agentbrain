@@ -233,7 +233,9 @@ def _cmd_doctor(config: AppConfig) -> int:
 
     # 只读检查 SOUL.md 存在性与漂移
     soul_path = config.broker.soul_path
-    if not soul_path.exists():
+    if soul_path is None:
+        print("[WARN] 未配置 soul_path：只影响复盘时的人格注入（memory / search 正常工作）")
+    elif not soul_path.exists():
         issues.append(f"SOUL.md missing: {soul_path}")
         print(f"[FAIL] SOUL missing: {soul_path}")
     else:

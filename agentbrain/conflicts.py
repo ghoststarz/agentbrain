@@ -28,11 +28,10 @@ _MAX_NOTICE_TEXT_CHARS = 120
 
 
 def default_notices_path() -> Path:
-    """返回默认冲突回执队列路径：%LOCALAPPDATA%\\agentbrain\\state\\notices.jsonl。"""
-    local_app = os.environ.get("LOCALAPPDATA")
-    if local_app:
-        return Path(local_app) / "agentbrain" / "state" / "notices.jsonl"
-    return Path.home() / "AppData" / "Local" / "agentbrain" / "state" / "notices.jsonl"
+    """返回默认冲突回执队列路径：`<runtime_root>/state/notices.jsonl`。"""
+    from agentbrain.config import default_runtime_root
+
+    return default_runtime_root() / "state" / "notices.jsonl"
 
 
 def _truncate_notice_text(text: str, max_chars: int = _MAX_NOTICE_TEXT_CHARS) -> str:

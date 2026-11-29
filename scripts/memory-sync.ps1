@@ -14,10 +14,10 @@ AgentBrain 记忆库跨机同步（阶段 1′）
 退出码恒为 0（计划任务里不该因为网络抖动报警）。
 #>
 param(
-    [string]$VaultRoot = "D:\Files\warehouse\Starlis\Asteria Lily\Memory",
+    [string]$VaultRoot = "",
     [string]$Remote = "origin",
     [string]$Branch = "main",
-    [string]$PythonExe = "E:\Code\mem-broker\.venv\Scripts\python.exe"
+    [string]$PythonExe = ""
 )
 
 $ErrorActionPreference = "Continue"
@@ -30,26 +30,73 @@ try { $OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
 $env:PYTHONIOENCODING = "utf-8"
 $env:PYTHONUTF8 = "1"
 
-$stateDir = Join-Path $env:LOCALAPPDATA "agentbrain\state"
-$logDir = Join-Path $env:LOCALAPPDATA "agentbrain\logs"
+# --- 路径解析：仓库里不写死任何机器路径 -----------------------------------
+# broker.yaml 位置优先级：AGENTBRAIN_BROKER_CONFIG → <runtime_root>/broker.yaml
+function Get-RuntimeRoot() {
+    if ($env:AGENTBRAIN_HOME) { return $env:AGENTBRAIN_HOME }
+    if ($env:LOCALAPPDATA)    { return (Join-Path $env:LOCALAPPDATA "agentbrain") }
+    if ($env:XDG_DATA_HOME)   { return (Join-Path $env:XDG_DATA_HOME "agentbrain") }
+    return (Join-Path $HOME ".local/share/agentbrain")
+}
+
+function Get-BrokerYamlPath() {
+    $cfg = $env:AGENTBRAIN_BROKER_CONFIG
+    if ($cfg -and (Test-Path $cfg)) { return $cfg }
+    return (Join-Path (Get-RuntimeRoot) "broker.yaml")
+}
+
+function Get-BrokerYamlValue([string]$key) {
+    $cfg = Get-BrokerYamlPath
+    if (-not (Test-Path $cfg)) { return "" }
+    foreach ($line in (Get-Content -Path $cfg -Encoding utf8 -ErrorAction SilentlyContinue)) {
+        if ($line -match ("^\s*" + [regex]::Escape($key) + ':\s*"?([^"\r\n#]+?)"?\s*(?:#.*)?$')) {
+            $val = $matches[1].Trim()
+            if ($env:LOCALAPPDATA) { $val = $val -replace '%LOCALAPPDATA%', $env:LOCALAPPDATA }
+            if ($val -match '^~') { $val = $val -replace '^~', $HOME }
+            return $val
+        }
+    }
+    return ""
+}
+
+function Resolve-StateDir() {
+    # notices 要写进 broker 实际使用的 state_dir：broker.yaml 可改它，写死默认值会两边读不到。
+    $explicit = Get-BrokerYamlValue "state_dir"
+    if ($explicit) { return ($explicit -replace '/', '\') }
+    return (Join-Path (Get-RuntimeRoot) "state")
+}
+
+function Resolve-LogDir() {
+    $explicit = Get-BrokerYamlValue "log_dir"
+    if ($explicit) { return ($explicit -replace '/', '\') }
+    return (Join-Path (Get-RuntimeRoot) "logs")
+}
+
+function Resolve-VaultRoot() {
+    if ($VaultRoot) { return $VaultRoot }
+    $fromCfg = Get-BrokerYamlValue "vault_root"
+    if ($fromCfg) { return $fromCfg }
+    return ""
+}
+
+function Resolve-PythonExe() {
+    if ($PythonExe) { return $PythonExe }
+    if ($env:AGENTBRAIN_PYTHON) { return $env:AGENTBRAIN_PYTHON }
+    $repoVenv = Join-Path (Split-Path -Parent $PSScriptRoot) ".venv\Scripts\python.exe"
+    if (Test-Path $repoVenv) { return $repoVenv }
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return "python"
+}
+
+$stateDir = Resolve-StateDir
+$logDir = Resolve-LogDir
+$VaultRoot = Resolve-VaultRoot
+$PythonExe = Resolve-PythonExe
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
 $logFile = Join-Path $logDir "memory-sync.log"
 $noticesFile = Join-Path $stateDir "notices.jsonl"
-
-function Resolve-StateDir() {
-    # notices 要写进 broker 实际使用的 state_dir：broker.yaml 可改它，写死 LOCALAPPDATA 会两边读不到。
-    $cfg = $env:AGENTBRAIN_BROKER_CONFIG
-    if (-not $cfg -or -not (Test-Path $cfg)) { $cfg = Join-Path $env:LOCALAPPDATA "agentbrain\broker.yaml" }
-    if (Test-Path $cfg) {
-        foreach ($line in (Get-Content -Path $cfg -Encoding utf8 -ErrorAction SilentlyContinue)) {
-            if ($line -match '^\s*state_dir:\s*"?([^"\r\n]+?)"?\s*$') {
-                return ($matches[1].Trim() -replace '/', '\')
-            }
-        }
-    }
-    return (Join-Path $env:LOCALAPPDATA "agentbrain\state")
-}
 
 function Write-Log([string]$msg) {
     $line = "{0} {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $msg
@@ -125,6 +172,11 @@ try {
         Move-Item -Force $logFile "$logFile.1"
     }
 } catch { }
+
+if (-not $VaultRoot) {
+    Write-Log "SKIP 未配置 vault_root：请用 -VaultRoot 指定，或在 broker.yaml 里写 vault_root"
+    exit 0
+}
 
 if (-not (Test-Path (Join-Path $VaultRoot ".git"))) {
     Write-Log "SKIP vault 不是 git 仓库：$VaultRoot"

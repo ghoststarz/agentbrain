@@ -11,15 +11,30 @@ from typing import Any
 import yaml
 
 
+def default_runtime_root() -> Path:
+    """返回本机运行时目录（索引、版本戳、审计、锁、日志）。
+
+    优先级：`AGENTBRAIN_HOME` → `%LOCALAPPDATA%/agentbrain`（Windows）
+    → `$XDG_DATA_HOME/agentbrain` 或 `~/.local/share/agentbrain`（POSIX）。
+    这样仓库里不需要写任何机器相关的绝对路径。
+    """
+    env_override = os.environ.get("AGENTBRAIN_HOME")
+    if env_override:
+        return Path(env_override).expanduser()
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        return Path(local_app_data) / "agentbrain"
+    xdg_data_home = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg_data_home).expanduser() if xdg_data_home else Path.home() / ".local" / "share"
+    return base / "agentbrain"
+
+
 def default_broker_config_path() -> Path:
     """获取默认的本机 broker.yaml 路径。"""
     env_override = os.environ.get("AGENTBRAIN_BROKER_CONFIG")
     if env_override:
-        return Path(env_override)
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        return Path(local_app_data) / "agentbrain" / "broker.yaml"
-    return Path.home() / "AppData" / "Local" / "agentbrain" / "broker.yaml"
+        return Path(env_override).expanduser()
+    return default_runtime_root() / "broker.yaml"
 
 
 @dataclass(frozen=True)
@@ -27,7 +42,7 @@ class BrokerConfig:
     """本机运行的 broker.yaml 配置。"""
 
     vault_root: Path
-    soul_path: Path
+    soul_path: Path | None
     port: int
     role: str
     index_dir: Path
@@ -277,16 +292,24 @@ def load_broker_config(path: str | Path | None = None) -> tuple[BrokerConfig, Pa
     raw: dict[str, Any] = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     agy_raw = raw.get("agy_rules_path")
     local_raw = raw.get("memory_local_path")
+    runtime_root = default_runtime_root()
+    soul_raw = raw.get("soul_path")
+
+    def _runtime_dir(key: str, default_sub: str) -> Path:
+        """运行时目录可省略：默认落在 default_runtime_root() 下，避免仓库里写机器绝对路径。"""
+        val = raw.get(key)
+        return _resolve_path(val) if val else (runtime_root / default_sub).resolve()
+
     broker = BrokerConfig(
         vault_root=_resolve_path(raw["vault_root"]),
-        soul_path=_resolve_path(raw["soul_path"]),
+        soul_path=_resolve_path(soul_raw) if soul_raw else None,
         port=int(raw.get("port", 18765)),
         role=str(raw.get("role", "primary")),
-        index_dir=_resolve_path(raw["index_dir"]),
-        rev_dir=_resolve_path(raw["rev_dir"]),
-        state_dir=_resolve_path(raw["state_dir"]),
-        audit_dir=_resolve_path(raw["audit_dir"]),
-        log_dir=_resolve_path(raw["log_dir"]),
+        index_dir=_runtime_dir("index_dir", "index"),
+        rev_dir=_runtime_dir("rev_dir", "rev"),
+        state_dir=_runtime_dir("state_dir", "state"),
+        audit_dir=_runtime_dir("audit_dir", "audit"),
+        log_dir=_runtime_dir("log_dir", "logs"),
         agy_rules_path=_resolve_path(agy_raw) if agy_raw else None,
         memory_local_path=_resolve_path(local_raw) if local_raw else None,
     )

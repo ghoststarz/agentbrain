@@ -3,10 +3,12 @@
 # 不要放进 vault，不要提交进 git。
 
 # Markdown 真源所在目录（Obsidian vault 或任意 Markdown 目录）
-vault_root: "D:/Notes/MyMemory"
+# 必填。支持 ~、%VAR%、$VAR —— 不要写死别人的机器路径。
+vault_root: "~/Notes/MyMemory"
 
-# 人格文件只读指针：不复制进 vault，每次渲染 boot 块时读取
-soul_path: "D:/Notes/SOUL.md"
+# 人格文件只读指针：不复制进 vault，每次渲染 boot 块时读取。
+# 可选；不填只影响后台复盘的人格注入，memory / search 照常工作。
+# soul_path: "~/Notes/SOUL.md"
 
 # HTTP 服务端口（只绑 127.0.0.1）
 port: 18765
@@ -14,9 +16,18 @@ port: 18765
 # 本机角色，预留给多机场景
 role: primary
 
-# 运行时目录：索引库、revision、状态、审计、日志都落在这里，可随时删除重建
-index_dir: "C:/Users/<you>/AppData/Local/agentbrain/index"
-rev_dir:   "C:/Users/<you>/AppData/Local/agentbrain/rev"
-state_dir: "C:/Users/<you>/AppData/Local/agentbrain/state"
-audit_dir: "C:/Users/<you>/AppData/Local/agentbrain/audit"
-log_dir:   "C:/Users/<you>/AppData/Local/agentbrain/logs"
+# 运行时目录：索引库、revision、状态、审计、日志都落在这里，可随时删除重建。
+# 全部可省略 —— 默认落在 <runtime_root>/{index,rev,state,audit,logs}，
+# 其中 <runtime_root> = AGENTBRAIN_HOME，否则 Windows 的 %LOCALAPPDATA%\agentbrain，
+# 否则 POSIX 的 ${XDG_DATA_HOME:-~/.local/share}/agentbrain。
+# 只有要把运行时数据放到别的盘（SSD、加密卷）时才需要显式写。
+# index_dir: "~/agentbrain-runtime/index"
+# rev_dir:   "~/agentbrain-runtime/rev"
+# state_dir: "~/agentbrain-runtime/state"
+# audit_dir: "~/agentbrain-runtime/audit"
+# log_dir:   "~/agentbrain-runtime/logs"
+
+# 可选：agy（Antigravity）全局规则文件路径，默认 ~/.gemini/GEMINI.md
+agy_rules_path:
+# 可选：本机覆盖层 memory.local.yaml 路径，默认 <vault_root>/profiles/<profile>/memory.local.yaml
+memory_local_path:

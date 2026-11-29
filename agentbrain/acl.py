@@ -10,18 +10,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agentbrain.config import AppConfig
+from agentbrain.config import AppConfig, default_runtime_root
 
 
 def default_tokens_path() -> Path:
     """获取默认的 tokens.json 路径（支持 AGENTBRAIN_TOKENS_PATH 环境变量覆盖）。"""
     env_override = os.environ.get("AGENTBRAIN_TOKENS_PATH")
     if env_override:
-        return Path(env_override)
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        return Path(local_app_data) / "agentbrain" / "tokens.json"
-    return Path.home() / "AppData" / "Local" / "agentbrain" / "tokens.json"
+        return Path(env_override).expanduser()
+    return default_runtime_root() / "tokens.json"
 
 
 def display_client_id(client_id: str) -> str:

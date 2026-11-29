@@ -100,21 +100,33 @@ def _format_review_receipts(receipts: Any) -> tuple[list[str], list[int]]:
 
 
 
+def _runtime_root() -> Path:
+    """与 broker 的 default_runtime_root() 保持一致（插件单文件，不能 import 包）。
+
+    优先级：AGENTBRAIN_HOME → %LOCALAPPDATA%/agentbrain → $XDG_DATA_HOME|~/.local/share。
+    """
+    env_override = os.environ.get("AGENTBRAIN_HOME")
+    if env_override:
+        return Path(env_override).expanduser()
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        return Path(local_app) / "agentbrain"
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "share"
+    return base / "agentbrain"
+
+
 def _default_broker_yaml() -> Path:
     env_override = os.environ.get("AGENTBRAIN_BROKER_CONFIG")
     if env_override:
-        return Path(env_override)
-    local_app = os.environ.get("LOCALAPPDATA")
-    if local_app:
-        return Path(local_app) / "agentbrain" / "broker.yaml"
-    return Path.home() / "AppData" / "Local" / "agentbrain" / "broker.yaml"
+        return Path(env_override).expanduser()
+    return _runtime_root() / "broker.yaml"
 
 
 def _provider_logger() -> logging.Logger:
     logger = logging.getLogger("agentbrain.provider")
     if not logger.handlers:
-        local_app = os.environ.get("LOCALAPPDATA")
-        base_dir = Path(local_app) / "agentbrain" / "logs" if local_app else Path.home() / "AppData" / "Local" / "agentbrain" / "logs"
+        base_dir = _runtime_root() / "logs"
         try:
             base_dir.mkdir(parents=True, exist_ok=True)
             handler = logging.FileHandler(base_dir / "provider.log", encoding="utf-8")
@@ -665,9 +677,7 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
     def _outbox_path(self) -> Path:
         if self._hermes_home:
             return Path(self._hermes_home) / "cache" / "proactive_outbox.jsonl"
-        local_app = os.environ.get("LOCALAPPDATA")
-        base = Path(local_app) / "agentbrain" / "outbox" if local_app else Path.home() / "AppData" / "Local" / "agentbrain" / "outbox"
-        return base / "hermes_proactive_outbox.jsonl"
+        return _runtime_root() / "outbox" / "hermes_proactive_outbox.jsonl"
 
     def _enqueue_outbox(self, event: dict[str, Any]) -> None:
         safe_event = dict(event)
