@@ -513,11 +513,38 @@ def load_memory_config(
     return memory, mem_path
 
 
+def detect_profile(vault_root: Path, explicit: str = "") -> str:
+    """解析记忆域 profile：显式参数 → `AGENTBRAIN_PROFILE` → vault 里唯一的 profiles/<id>。
+
+    仓库里不再写死任何人的 profile 名；只有一个记忆域时直接用它。
+    """
+    clean = (explicit or "").strip()
+    if clean:
+        return clean
+    env_profile = os.environ.get("AGENTBRAIN_PROFILE", "").strip()
+    if env_profile:
+        return env_profile
+    profiles_dir = vault_root / "profiles"
+    try:
+        names = sorted(
+            d.name
+            for d in profiles_dir.iterdir()
+            if d.is_dir() and (d / "memory.yaml").is_file()
+        )
+    except OSError:
+        names = []
+    if len(names) == 1:
+        return names[0]
+    if "default" in names:
+        return "default"
+    return names[0] if names else "default"
+
+
 def load_config(
     broker_path: str | Path | None = None,
-    profile: str = "lily",
+    profile: str = "",
 ) -> AppConfig:
-    """加载完整应用配置。"""
+    """加载完整应用配置；profile 省略时从 vault 自动探测。"""
     broker, b_path = load_broker_config(broker_path)
     local_override = (
         broker.memory_local_path
@@ -526,7 +553,7 @@ def load_config(
     )
     memory, m_path = load_memory_config(
         broker.vault_root,
-        profile=profile,
+        profile=detect_profile(broker.vault_root, profile),
         local_override_path=local_override,
     )
     return AppConfig(

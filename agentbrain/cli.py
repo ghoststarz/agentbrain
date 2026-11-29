@@ -267,7 +267,7 @@ def _cmd_doctor(config: AppConfig) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agentbrain", description="AgentBrain mem-broker CLI")
     parser.add_argument("--config", default=None, help="指定 broker.yaml 路径")
-    parser.add_argument("--profile", default="lily", help="指定记忆域 profile（默认 lily）")
+    parser.add_argument("--profile", default="", help="指定记忆域 profile（默认从 vault 的 profiles/ 自动探测）")
 
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="初始化运行时目录与索引库")

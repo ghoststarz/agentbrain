@@ -33,7 +33,7 @@ def dispatch_serve_command(config: AppConfig, args: argparse.Namespace) -> int |
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agentbrain.serve", description="AgentBrain HTTP / MCP server CLI")
     parser.add_argument("--config", default=None, help="指定 broker.yaml 路径")
-    parser.add_argument("--profile", default="lily", help="指定记忆域 profile（默认 lily）")
+    parser.add_argument("--profile", default="", help="指定记忆域 profile（默认从 vault 的 profiles/ 自动探测）")
     sub = parser.add_subparsers(dest="command", required=True)
     register_serve_subparsers(sub)
     return parser

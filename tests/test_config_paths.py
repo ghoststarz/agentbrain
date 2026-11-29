@@ -152,3 +152,46 @@ def test_explicit_runtime_dirs_win_over_defaults(tmp_path: Path, monkeypatch: py
     assert broker.state_dir == (tmp_path / "st").resolve()
     # 未显式写的仍然走默认
     assert broker.log_dir == (tmp_path / "runtime").resolve() / "logs"
+
+
+def _make_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_broker: str = "") -> Path:
+    monkeypatch.setenv("AGENTBRAIN_HOME", str(tmp_path / "runtime"))
+    vault = tmp_path / "vault"
+    (vault / "profiles" / "demo").mkdir(parents=True)
+    (vault / "profiles" / "demo" / "memory.yaml").write_text(
+        "schema: 1\nprofile: demo\nidentity: {mode: pointer}\n", encoding="utf-8"
+    )
+    cfg_path = tmp_path / "broker.yaml"
+    cfg_path.write_text(f'vault_root: "{vault.as_posix()}"\n' + extra_broker, encoding="utf-8")
+    return cfg_path
+
+
+def test_profile_is_detected_from_single_domain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """只有一个记忆域时不用 --profile，仓库里也不该写死任何人的 profile 名。"""
+    cfg = _make_config(tmp_path, monkeypatch)
+    monkeypatch.delenv("AGENTBRAIN_PROFILE", raising=False)
+    from agentbrain.config import load_config
+
+    app = load_config(cfg)
+    assert app.memory.profile == "demo"
+
+
+def test_profile_env_override_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _make_config(tmp_path, monkeypatch)
+    monkeypatch.setenv("AGENTBRAIN_PROFILE", "demo")
+    from agentbrain.config import load_config
+
+    assert load_config(cfg).memory.profile == "demo"
+
+
+def test_agy_rules_not_written_without_soul(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """没有人格指针时不许覆盖用户主目录的 GEMINI.md。"""
+    cfg = _make_config(tmp_path, monkeypatch, extra_broker=f'agy_rules_path: "{(tmp_path / "GEMINI.md").as_posix()}"\n')
+    from agentbrain.agy_rules import sync_agy_rules
+    from agentbrain.config import load_config
+
+    app = load_config(cfg)
+    result = sync_agy_rules(app)
+    assert result["skipped"] is True
+    assert result.get("reason") == "soul_missing"
+    assert not (tmp_path / "GEMINI.md").exists()

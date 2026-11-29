@@ -47,6 +47,18 @@ def sync_agy_rules(config: AppConfig, target: str = "antigravity") -> dict[str, 
     # 只有 primary 实例才拥有这份文件；只读副本/临时配置不该写用户的 home
     if str(config.broker.role).strip().lower() != "primary":
         return {"path": str(path), "chars": 0, "changed": False, "backed_up": False, "skipped": True}
+    # 没有配人格就不能覆盖全局规则文件：否则第二个 vault / 临时配置
+    # 会把用户主目录那份 GEMINI.md 刷成 "(SOUL 未配置)" 的空壳。
+    soul = config.broker.soul_path
+    if soul is None or not Path(soul).exists():
+        return {
+            "path": str(path),
+            "chars": 0,
+            "changed": False,
+            "backed_up": False,
+            "skipped": True,
+            "reason": "soul_missing",
+        }
 
     content = build_agy_rules(config, target=target)
     existed = path.exists()

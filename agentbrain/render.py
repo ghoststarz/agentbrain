@@ -94,13 +94,13 @@ def _identity_intro(markdown: str, target: str) -> str:
     return block
 
 
-def build_identity_block(soul_path: Path, target: str = "codex", max_chars: int = 1600) -> str:
+def build_identity_block(soul_path: Path | None, target: str = "codex", max_chars: int = 1600) -> str:
     """渲染跨端身份块：自我陈述 + 特质 + 语气（+ 外观设定）。
 
     与 `extract_soul_excerpt` 的区别：那个只抓「特质 / 语气」两小节，给 Hermes 的
     静态预算用；这个优先给「我是谁」，再补特质与语气，总量受 max_chars 约束。
     """
-    if not soul_path.exists():
+    if soul_path is None or not soul_path.exists():
         return "(SOUL 未配置)"
     try:
         raw = soul_path.read_text(encoding="utf-8").strip()
@@ -148,9 +148,9 @@ def _truncate_on_sentence(text: str, max_chars: int) -> str:
     return head.rstrip() + "…"
 
 
-def extract_soul_excerpt(soul_path: Path, max_chars: int = 600) -> str:
+def extract_soul_excerpt(soul_path: Path | None, max_chars: int = 600) -> str:
     """从 SOUL.md 摘录「人格 + 语气」小节（<=600 字）；缺失则返回占位符。"""
-    if not soul_path.exists():
+    if soul_path is None or not soul_path.exists():
         return "(SOUL 未配置)"
     try:
         raw = soul_path.read_text(encoding="utf-8").strip()
