@@ -593,6 +593,63 @@ def _normalize_section_key(raw: Any) -> str | None:
     return s or None
 
 
+# section_key 顶层受控词表：命中「同 key 就地更新」的前提是 key 空间收敛。
+# 审计实测：45 篇 ADR 用了 43 个不同 key（通道一个主题长出 7 个 key），
+# 就地更新永远不命中，于是每次复盘都在新建文件。这里锁住顶层，
+# 让新 key 只能落在既有大类下；方面层（点号后）仍留给模型自由命名。
+# 清单里保留了历史遗留顶层，避免既有笔记在下次更新时被拒。
+SECTION_KEY_ROOTS: frozenset[str] = frozenset(
+    {
+        # 推荐使用（提示词里给出的口径）
+        "记忆系统",
+        "通道",
+        "自主行动",
+        "人格",
+        "工具",
+        "桌面",
+        "工作",
+        "日常",
+        "状态",
+        # 历史遗留，兼容存量笔记；新内容不要再用
+        "记忆结构",
+        "消息通道",
+        "通信",
+        "交换",
+        "声音",
+        "远程接入",
+        "桌面控制",
+        "Lily",
+        "Hermes",
+    }
+)
+
+
+def _assert_section_key_root(
+    op_idx: int,
+    section_key: str | None,
+    *,
+    note_type: str = "",
+    scope: str = "global",
+) -> None:
+    """校验 section_key 顶层是否在受控词表内。
+
+    只约束 `scope=global` 的长期笔记：项目页内的小节 key 归项目自己的域名
+    （如 `galaxy.rock`），`state` 走固定槽位（`状态.现在` / `状态.这几天`），
+    这两类不受词表约束。
+    """
+    if not section_key:
+        return
+    if scope == "project" or note_type == "state":
+        return
+    root = section_key.split(".", 1)[0].strip()
+    if root in SECTION_KEY_ROOTS:
+        return
+    raise BatchValidationError(
+        f"operation[{op_idx}] section_key 顶层大类 {root!r} 不在受控词表内；"
+        f"可用：{sorted(SECTION_KEY_ROOTS)}。若确实开不出合适的大类，省略 section_key 与标题内的点号。"
+    )
+
+
 def _normalize_summary(raw: Any, *, max_chars: int = MAX_SUMMARY_CHARS) -> str | None:
     s = " ".join(str(raw or "").split()).strip()
     if not s:
@@ -1546,6 +1603,7 @@ def validate_and_apply_batch(
             op["scope"] = scope
             op["links"] = _normalize_str_list(op.get("links"))
             op["section_key"] = _normalize_section_key(op.get("section_key"))
+            _assert_section_key_root(idx, op["section_key"], note_type=note_type, scope=scope)
             op["summary"] = _normalize_summary(op.get("summary"))
             fact_key = str(op.get("fact_key") or "").strip() or None
             merge_into = str(op.get("merge_into") or "").strip() or None

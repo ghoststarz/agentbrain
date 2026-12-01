@@ -1,8 +1,9 @@
 """Targeted regression tests for Stage 2 independent-review fixes (Items 1-7).
 
-预算常量说明：`model_max_context_chars` 由 3600 上调到 5200（review_system 现约 3.7k 字）。review_system.md 扩容后
-（含四类 note_type 判据与样例，约 3.0k 字）系统段不再给窄预算留出足够 event_budget，
-3600 会直接抛 ContextBudgetExceeded，改的是预算假设而不是断言。
+预算常量说明：`model_max_context_chars` 由 3600 → 5200 → 6600（review_system.md 扩容后约 4.1k 字）。
+5200 那次是因为系统段带四类 note_type 判据与样例；6600 这次是因为 decision 判据收紧 +
+section_key 受控词表多写了两段，同时 existing_memory 能带回的已有笔记从 1-2 篇变成最多 3 篇。
+**改的始终是预算假设，不是断言**——分段/幂等的期望值必须原样保留。
 """
 
 from __future__ import annotations
@@ -533,7 +534,7 @@ def test_immutable_segmentation_accumulates_applied_and_dry_run_and_stop_alive(t
                 enabled=True,
                 model_endpoint=srv.endpoint,
                 model_name="fake",
-                model_max_context_chars=5200,
+                model_max_context_chars=6600,
             ),
         )
         store = ProactiveStore.from_app_config(cfg, clock=clock)
@@ -563,7 +564,7 @@ def test_immutable_segmentation_accumulates_applied_and_dry_run_and_stop_alive(t
                 enabled=True,
                 model_endpoint=srv2.endpoint,
                 model_name="fake",
-                model_max_context_chars=5200,
+                model_max_context_chars=6600,
             ),
         )
         store2 = ProactiveStore.from_app_config(cfg2, clock=clock)
@@ -835,7 +836,7 @@ def test_two_segment_same_project_uses_trusted_post_write_hashes_and_rejects_ext
             enabled=True,
             model_endpoint="http://127.0.0.1:9999/v1",
             model_name="fake",
-            model_max_context_chars=5200,
+            model_max_context_chars=6600,
         ),
     )
     alpha_path = cfg.profile_dir / "20_LongTerm" / "Projects" / "Alpha.md"
@@ -910,7 +911,7 @@ def test_two_segment_same_project_uses_trusted_post_write_hashes_and_rejects_ext
             enabled=True,
             model_endpoint="http://127.0.0.1:9999/v1",
             model_name="fake",
-            model_max_context_chars=5200,
+            model_max_context_chars=6600,
         ),
     )
     alpha2 = cfg2.profile_dir / "20_LongTerm" / "Projects" / "Alpha.md"

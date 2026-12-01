@@ -541,6 +541,9 @@ def _collect_existing_context(
     query_terms = " ".join(ev.content[:120] for ev in events[:5]).strip()
     if query_terms:
         try:
+            # 这里要的是「复盘时看一眼已有的相关笔记」，不是对话注入。检索预算
+            # （retrieval.max_chars）只服务对话 prefetch；复盘的上下文规模由下方
+            # context_budget 控制（HOT -> 项目页 -> 关键词检索，逐条累加到预算为止）。
             res = search_notes(config, query_terms[:300], k_override=5, hops_override=1)
             for hit in res.get("hits") or []:
                 rel = str(hit.get("path") or "").replace("\\", "/")

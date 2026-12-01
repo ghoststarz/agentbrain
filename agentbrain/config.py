@@ -86,7 +86,7 @@ class RetrievalConfig:
 
     seed_k: int = 5
     hops: int = 1
-    max_chars: int = 1200
+    max_chars: int = 1800
     hard_max_chars: int = 2400
     half_life_days: float = 30.0
     superseded_penalty: float = 0.3
@@ -359,7 +359,7 @@ def load_memory_config(
     retrieval = RetrievalConfig(
         seed_k=int(ret_raw.get("seed_k", 5)),
         hops=int(ret_raw.get("hops", 1)),
-        max_chars=int(ret_raw.get("max_chars", 1200)),
+        max_chars=int(ret_raw.get("max_chars", 1800)),
         hard_max_chars=int(ret_raw.get("hard_max_chars", 2400)),
         half_life_days=float(ret_raw.get("half_life_days", 30)),
         superseded_penalty=float(ret_raw.get("superseded_penalty", 0.3)),

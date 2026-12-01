@@ -10,6 +10,7 @@ import re
 import sqlite3
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from agentbrain.config import AppConfig, RetrievalConfig
@@ -569,6 +570,28 @@ def recall_fts(
     return scored_hits, evidence_bypassed
 
 
+def _inject_cost(hit: dict[str, Any]) -> int:
+    """估算一条命中在注入侧占用的字符数（不是整个 hit JSON 的体积）。
+
+    注入侧（`render.render_prefetch` 与 Hermes 插件的 prefetch）只输出
+    `- <文件名去 .md> — <summary≤120字>` 这一行，`excerpt` 与 `connected` 从不进上下文。
+    早期版本按 `len(json.dumps(hit))` 计费，实测 820–850 字符/条 vs 渲染 65–80 字符，
+    虚高 10 倍以上，导致 1200 的预算只装得下 1 条命中（审计实测 249 次召回从未超过 2 条）。
+    """
+    path = str(hit.get("path") or "").strip()
+    if path:
+        name = Path(path).stem
+    else:
+        raw_title = str(hit.get("title") or "").strip()
+        name = raw_title[:-3] if raw_title.lower().endswith(".md") else raw_title
+    summary = " ".join(str(hit.get("summary") or "").split()).strip()
+    if not summary:
+        summary = " ".join(str(hit.get("excerpt") or "").split()).strip()[:100]
+    if len(summary) > 120:
+        summary = summary[:119].rstrip() + "…"
+    return len(f"- {name} — {summary}") + 1
+
+
 def rank_and_budget(
     conn: sqlite3.Connection,
     trigger_hits: list[CandidateHit],
@@ -623,7 +646,7 @@ def rank_and_budget(
     truncated = False
     used_chars = 0
     for hit in materialized:
-        hit_len = len(json.dumps(hit, ensure_ascii=False))
+        hit_len = _inject_cost(hit)
         if final_hits and (used_chars + hit_len > budget_limit):
             truncated = True
             break
@@ -734,5 +757,5 @@ def filter_hits_for_inject(result: dict[str, Any], min_score: float) -> dict[str
         filtered["total_chars"] = 0
         filtered.pop("evidence_gate", None)
     else:
-        filtered["total_chars"] = sum(len(json.dumps(h, ensure_ascii=False)) for h in kept)
+        filtered["total_chars"] = sum(_inject_cost(h) for h in kept)
     return filtered
