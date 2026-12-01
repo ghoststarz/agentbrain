@@ -121,23 +121,58 @@ def _compute_token_idf(
     return math.log((total_notes + 1.0) / (df + 0.5)) / denom
 
 
+def _parse_us_date(us: int | None) -> dt.date | None:
+    """把 last_access_us（UTC 微秒时间戳）转成日期。"""
+    if not us:
+        return None
+    try:
+        return dt.datetime.fromtimestamp(int(us) / 1_000_000, tz=dt.timezone.utc).date()
+    except (OverflowError, OSError, ValueError, TypeError):
+        return None
+
+
 def _compute_activity(
     category: str | None,
+    note_type: str | None,
     last_activated: str | None,
     created: str | None,
     updated: str | None,
+    last_access_us: int | None,
     confidence: float,
     pinned: int,
     half_life_days: float,
     today: dt.date,
+    *,
+    superseded: bool = False,
 ) -> float:
-    """计算记忆活性 A；只有 stable_profile 不衰减。"""
+    """计算记忆活性 A。
+
+    两类不衰减：
+    - `category == "stable_profile"`：稳定画像。
+    - 未被取代的 `decision`：决策的价值由「是否被 superseded_by 废止」决定，
+      不由距今多少天决定。审计实测 45 篇 ADR 全部按 60 天半衰期衰减，
+      90 天后要 2.83 倍证据分才能追平新笔记，等于把长期规则慢慢埋掉。
+
+    其余笔记的衰减锚点取「最近一次被检索 / 激活 / 更新 / 创建」中最新的那个。
+    旧实现只认 `last_activated or created or updated`，而检索写入的是
+    `last_access_us`（索引里 48/59 有值、`last_activated` 只有 1/59），
+    两个字段从不互通，于是更新过、天天被引用的笔记仍按创建日衰老。
+    """
     if category == "stable_profile":
         return 1.0
-
-    anchor = _parse_date(last_activated) or _parse_date(created) or _parse_date(updated)
-    if anchor is None:
+    if note_type == "decision" and not superseded:
         return 1.0
+
+    anchors = [
+        _parse_date(last_activated),
+        _parse_date(created),
+        _parse_date(updated),
+        _parse_us_date(last_access_us),
+    ]
+    valid_anchors = [a for a in anchors if a is not None]
+    if not valid_anchors:
+        return 1.0
+    anchor = max(valid_anchors)
 
     days = max(0, (today - anchor).days)
     importance = 1.0 if pinned else max(0.0, min(1.0, confidence)) * 0.5
@@ -507,15 +542,19 @@ def recall_fts(
         )
 
         fm = json.loads(note_row["fm_json"])
+        superseded_by = fm.get("superseded_by")
         activity_a = _compute_activity(
             category=note_row["category"],
+            note_type=note_row["type"],
             last_activated=note_row["last_activated"],
             created=note_row["created"],
             updated=note_row["updated"],
+            last_access_us=note_row["last_access_us"],
             confidence=float(note_row["confidence"] or 1.0),
             pinned=int(note_row["pinned"] or 0),
             half_life_days=ret_cfg.half_life_days,
             today=ref_date,
+            superseded=bool(superseded_by),
         )
         validity_v = _compute_validity(note_row["valid_to"], ref_date)
 
@@ -527,7 +566,6 @@ def recall_fts(
         hub_h = min(1.0, in_degree / 10.0)
 
         base_score = (evidence_c * activity_a) + 0.30 * hub_h + 0.10 * validity_v
-        superseded_by = fm.get("superseded_by")
         final_score = base_score * ret_cfg.superseded_penalty if superseded_by else base_score
 
         excerpt = _make_excerpt(note_best_chunk[nid][1], title=str(note_row["title"]))
