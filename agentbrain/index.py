@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import json
 import logging
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -139,14 +140,32 @@ class ReindexStats:
     revision: int
 
 
-def connect_db(db_path: Path) -> sqlite3.Connection:
-    """打开 SQLite 连接并启用 WAL 与外键约束。"""
+@contextlib.contextmanager
+def connect_db(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """打开 SQLite 连接（WAL + 外键 + 忙等 + 提前 checkpoint），退出时显式关闭。
+
+    两个坑（审计实测）：
+    1. `sqlite3.Connection.__exit__` 只做 commit/rollback，**不 close**。常驻 HTTP server
+       里靠引用计数回收连接会攒下隐性长连接，阻塞 WAL 的 TRUNCATE checkpoint。
+    2. 原实现没有 `busy_timeout`，同步脚本的 reindex 与 broker 写入撞锁时直接报错，
+       被上层吞成 WARN，vault 与索引库静默漂移。`wal_autocheckpoint=200`（约 800KB）
+       让 WAL 不再长到主库体积的 2 倍以上。
+    """
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA wal_autocheckpoint=200;")
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def _ensure_notes_columns(conn: sqlite3.Connection) -> None:
@@ -544,35 +563,49 @@ def reindex(config: AppConfig) -> ReindexStats:
                 conn.execute("DELETE FROM sections WHERE note_path = ?", (old_path,))
                 deleted += 1
 
-        _resolve_link_targets(conn)
-        converged = _converge_fact_keys(conn)
-
-        # 更新 revision
-        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        # 先取当前 revision：下面要判断「本次是否真的有任何变更」。
         rev_row = conn.execute(
             "SELECT revision FROM rev WHERE scope = ?",
             (config.memory.profile,),
         ).fetchone()
         current_rev = int(rev_row["revision"]) if rev_row else 0
-        new_rev = current_rev + 1 if (added or updated or deleted or current_rev == 0) else current_rev
-        conn.execute(
-            """
-            INSERT INTO rev (scope, revision, updated_at) VALUES (?, ?, ?)
-            ON CONFLICT(scope) DO UPDATE SET revision = excluded.revision, updated_at = excluded.updated_at
-            """,
-            (config.memory.profile, new_rev, now),
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+
+        if not (added or updated or deleted) and current_rev > 0:
+            # 空跑快速返回：无变更时不跑 _resolve_link_targets / _converge_fact_keys，
+            # 也不写 rev 表。这两个函数会全表 UPDATE links（实测 264 行）并提交事务，
+            # 而 memory-sync.ps1 每 10 分钟无条件跑一次 reindex（本机实测还会触发两次），
+            # 10 小时空跑就能把 WAL 顶到主库体积的 2.3 倍。
+            converged = 0
+            conn.commit()
+            total_notes = int(conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0])
+            total_chunks = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+            total_links = int(conn.execute("SELECT COUNT(*) FROM links").fetchone()[0])
+            new_rev = current_rev
+        else:
+            _resolve_link_targets(conn)
+            converged = _converge_fact_keys(conn)
+
+            new_rev = current_rev + 1 if (added or updated or deleted or current_rev == 0) else current_rev
+            conn.execute(
+                """
+                INSERT INTO rev (scope, revision, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(scope) DO UPDATE SET revision = excluded.revision, updated_at = excluded.updated_at
+                """,
+                (config.memory.profile, new_rev, now),
+            )
+
+            total_notes = int(conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0])
+            total_chunks = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+            total_links = int(conn.execute("SELECT COUNT(*) FROM links").fetchone()[0])
+            conn.commit()
+
+    # 同步写入 rev_dir 状态文件（revision 未变时不必重写同一个 JSON）
+    if new_rev != current_rev:
+        atomic_write_json(
+            config.broker.rev_dir / f"{config.memory.profile}.json",
+            {"scope": config.memory.profile, "revision": new_rev, "updated_at": now},
         )
-
-        total_notes = int(conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0])
-        total_chunks = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
-        total_links = int(conn.execute("SELECT COUNT(*) FROM links").fetchone()[0])
-        conn.commit()
-
-    # 同步写入 rev_dir 状态文件
-    atomic_write_json(
-        config.broker.rev_dir / f"{config.memory.profile}.json",
-        {"scope": config.memory.profile, "revision": new_rev, "updated_at": now},
-    )
 
     return ReindexStats(
         added=added,

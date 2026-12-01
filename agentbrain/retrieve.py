@@ -48,6 +48,26 @@ class CandidateHit:
 _MANAGED_MARKER_RE = re.compile(r"<!--\s*agentbrain:managed:(?:start|end)\s*-->")
 _HEADING_PREFIX_RE = re.compile(r"^#{1,6}\s*")
 
+# 已确认过表结构的库路径。`_ensure_chunks_columns()` 里有 PRAGMA table_info 与
+# `CREATE TABLE IF NOT EXISTS sections`，在每次检索都执行会拿 schema 锁并让
+# 只读连接直接报错。同一进程内每个库只需要跑一次。
+_ENSURED_DB_PATHS: set[str] = set()
+
+
+def _ensure_chunks_columns_cached(conn: sqlite3.Connection) -> None:
+    """每个库路径只做一次结构迁移，避免检索热路径反复执行 DDL。"""
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        db_path = str(row["file"] or "") if row is not None else ""
+    except sqlite3.Error:
+        db_path = ""
+    if db_path and db_path in _ENSURED_DB_PATHS:
+        return
+    _ensure_chunks_columns(conn)
+    if db_path:
+        _ENSURED_DB_PATHS.add(db_path)
+
+
 
 def _clean_summary_text(text: str) -> str:
     """把受管块标记、标题行、多余空白从摘要里剔掉，避免注入出一行 `<!-- ... -->`。"""
@@ -400,7 +420,7 @@ def recall_fts(
         tok: _compute_token_idf(conn, tok, total_notes) for tok in evidence_tokens
     }
 
-    _ensure_chunks_columns(conn)
+    _ensure_chunks_columns_cached(conn)
     matched_rows = conn.execute(
         """
         SELECT c.id AS chunk_id, c.note_id, c.text, c.seg, c.section_key, bm25(chunks_fts) AS bm25_rank
