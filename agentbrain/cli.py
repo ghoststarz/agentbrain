@@ -14,6 +14,7 @@ from typing import Sequence
 from agentbrain.atomic import atomic_write_json
 from agentbrain.config import AppConfig, load_config
 from agentbrain.index import connect_db, init_db, reindex
+from agentbrain.links import audit_links, rename_note
 from agentbrain.retrieve import search_notes
 from agentbrain.serve import dispatch_serve_command, register_serve_subparsers
 
@@ -257,10 +258,57 @@ def _cmd_doctor(config: AppConfig) -> int:
             )
             print(f"[OK] SOUL exists, baseline recorded, no drift (sha256={current_hash[:12]}...): {soul_path}")
 
+    if config.profile_dir.exists():
+        dangling = audit_links(config)
+        print(f"dangling_links: {len(dangling)}")
+    else:
+        print("dangling_links: 0")
+
     if issues:
         for err in issues:
             print(f"[ERROR] {err}", file=sys.stderr)
         return 1
+    return 0
+
+
+def _cmd_links_check(config: AppConfig) -> int:
+    dangling = audit_links(config)
+    if not dangling:
+        print(f"links check OK: 0 dangling links (profile={config.memory.profile})")
+        return 0
+    for item in dangling:
+        sugg = item.get("suggestion") or []
+        sugg_str = f" (suggestions: {', '.join(sugg)})" if sugg else ""
+        print(f"{item['src']}:{item['line']} -> [[{item['target']}]]{sugg_str}")
+    print(f"dangling_links: {len(dangling)}")
+    return 1
+
+
+def _cmd_rename(config: AppConfig, target: str, new_title: str, *, dry_run: bool = False) -> int:
+    from agentbrain.proactive_apply import BatchValidationError
+
+    try:
+        res = rename_note(config, target, new_title, dry_run=dry_run)
+    except (FileNotFoundError, FileExistsError, ValueError, BatchValidationError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+    mode = "[DRY-RUN] " if dry_run else ""
+    if res["no_op"]:
+        print(f"{mode}no-op: {res['old_path']} 已是目标名称与标题，无需写入")
+        return 0
+
+    if res["file_renamed"]:
+        print(f"{mode}rename: {res['old_path']} -> {res['new_path']}")
+    else:
+        print(f"{mode}update: {res['new_path']}")
+    print(f"{mode}title: {res['old_title']!r} -> {res['new_title']!r}")
+    if res["aliases"]:
+        print(f"{mode}aliases: {res['aliases']}")
+    updates = res["link_updates"]
+    print(f"{mode}link_updates: {len(updates)}")
+    for item in updates:
+        print(f"  {item['file']}:{item['line']}: {item['old']} -> {item['new']}")
     return 0
 
 
@@ -280,6 +328,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_sections.add_argument("--all", action="store_true", dest="all_sections", help="列出范围内全部小节（不只候选）")
     sub.add_parser("status", help="查看索引状态")
     sub.add_parser("doctor", help="环境与 SOUL 漂移诊断")
+
+    p_links = sub.add_parser("links", help="链接维护与审计")
+    links_sub = p_links.add_subparsers(dest="links_action", required=True)
+    p_links_check = links_sub.add_parser("check", help="只读扫描全库断链（有断链则退出码 1）")
+    p_links_check.add_argument("--config", dest="sub_config", default=None, help="指定 broker.yaml 路径")
+    p_links_check.add_argument("--profile", dest="sub_profile", default="", help="指定记忆域 profile")
+
+    p_rename = sub.add_parser("rename", help="把一篇笔记改名并级联更新全库双链引用")
+    p_rename.add_argument("target", help="目标笔记（rel_path 或 title）")
+    p_rename.add_argument("--to", dest="new_title", required=True, help="新标题")
+    p_rename.add_argument("--dry-run", action="store_true", help="试运行：仅打印将发生的改动，不写盘")
+    p_rename.add_argument("--config", dest="sub_config", default=None, help="指定 broker.yaml 路径")
+    p_rename.add_argument("--profile", dest="sub_profile", default="", help="指定记忆域 profile")
     p_agy = sub.add_parser("sync-agy", help="把身份与热记忆写进 agy 的全局规则文件")
     p_agy.add_argument("--target", default="antigravity", help="渲染目标（默认 antigravity）")
 
@@ -349,7 +410,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(payload)
         return 0
 
-    config = load_config(broker_path=args.config, profile=args.profile)
+    eff_config = getattr(args, "sub_config", None) or args.config
+    eff_profile = getattr(args, "sub_profile", "") or args.profile
+    config = load_config(broker_path=eff_config, profile=eff_profile)
 
     if args.command == "init":
         return _cmd_init(config)
@@ -368,6 +431,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_status(config)
     if args.command == "doctor":
         return _cmd_doctor(config)
+    if args.command == "links":
+        if args.links_action == "check":
+            return _cmd_links_check(config)
+        return 2
+    if args.command == "rename":
+        return _cmd_rename(config, args.target, args.new_title, dry_run=bool(args.dry_run))
     if args.command == "sync-agy":
         from agentbrain.agy_rules import sync_agy_rules
 

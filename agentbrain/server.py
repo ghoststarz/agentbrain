@@ -21,6 +21,7 @@ from agentbrain.diary import DiaryGateError, append_diary, read_diary, today_dia
 from agentbrain.handoff import read_handoff, upsert_handoff
 from agentbrain.index import connect_db, reindex
 from agentbrain.parse import normalize_trigger_order, parse_note
+from agentbrain.proactive_apply import BatchValidationError
 from agentbrain.proactive_redaction import redact_secrets
 from agentbrain.render import _extract_section, get_current_revision, render_boot, render_delta
 from agentbrain.retrieve import filter_hits_for_inject, search_notes
@@ -1160,6 +1161,8 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not_found", "path": path})
         except AuthError as exc:
             self._send_json(exc.status_code, {"error": exc.error, "detail": exc.detail})
+        except BatchValidationError as exc:
+            self._send_json(400, {"error": "invalid_request", "detail": str(exc)})
         except ServiceError as exc:
             self._send_json(exc.status_code, {"error": exc.error, "detail": exc.detail})
         except Exception as exc:

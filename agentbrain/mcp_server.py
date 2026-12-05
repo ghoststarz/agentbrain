@@ -12,6 +12,7 @@ from mcp.types import ToolAnnotations
 
 from agentbrain.acl import AuthError, AuthIdentity, authenticate_bearer
 from agentbrain.config import AppConfig
+from agentbrain.links import normalize_note_title
 from agentbrain.server import BrokerService
 
 
@@ -92,6 +93,16 @@ def create_mcp_server(config: AppConfig, client_id: str = "codex") -> MCPServer:
         fact_key: str | None = None,
         title: str | None = None,
     ) -> str:
+        effective_title = title
+        if not effective_title:
+            first_line = (
+                str(content or "").splitlines()[0].lstrip("#").strip()
+                if str(content or "").strip()
+                else ""
+            )
+            effective_title = first_line[:60] or None
+        if effective_title:
+            title = normalize_note_title(config.profile_dir, type, effective_title)
         return _to_json(
             service.write_note(
                 {

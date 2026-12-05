@@ -286,8 +286,13 @@ def _assert_no_symlink_escape(config: AppConfig, rel_path: str) -> Path:
     return candidate
 
 
-def _assert_safe_profile_subpath(config: AppConfig, rel_path: str) -> Path:
-    """严格校验普通受限写入路径：禁止身份/配置/归档/日记直写与符号链接逃逸。"""
+def _assert_safe_profile_subpath(
+    config: AppConfig,
+    rel_path: str,
+    *,
+    check_naming: bool = False,
+) -> Path:
+    """严格校验普通受限写入路径：禁止身份/配置/归档/日记直写与符号链接逃逸；新建写入时可选校验 20_LongTerm 命名契约。"""
     candidate = _assert_no_symlink_escape(config, rel_path)
     parts = Path(str(rel_path).strip()).parts
     lower_name = parts[-1].lower()
@@ -295,6 +300,10 @@ def _assert_safe_profile_subpath(config: AppConfig, rel_path: str) -> Path:
         raise BatchValidationError(f"禁止写入受保护文件: {rel_path!r}")
     if any(parts[0].lower() == d.lower() for d in _FORBIDDEN_DIRS):
         raise BatchValidationError(f"禁止直接写入受限目录: {rel_path!r}")
+    if check_naming and not candidate.exists():
+        from agentbrain.links import validate_longterm_filename
+
+        validate_longterm_filename(rel_path)
     return candidate
 
 
@@ -1694,14 +1703,14 @@ def validate_and_apply_batch(
                         )
                     preview_seq = _allocate_next_seq(config, note_type)
                     preview_rel = f"{_LONGTERM_DIRS[note_type]}/{_build_new_note_filename(note_type, title, seq=preview_seq)}"
-                    _assert_safe_profile_subpath(config, preview_rel)
+                    _assert_safe_profile_subpath(config, preview_rel, check_naming=True)
                     op["_needs_seq_alloc"] = True
                     op["_resolved_rel"] = preview_rel
                     op["_resolved_target"] = config.profile_dir / preview_rel
                 else:
                     date_ymd = _resolve_note_date_compact(op, job, eff_clock)
                     rel = f"{_LONGTERM_DIRS[note_type]}/{_build_new_note_filename(note_type, title, date_ymd)}"
-                    target = _assert_safe_profile_subpath(config, rel)
+                    target = _assert_safe_profile_subpath(config, rel, check_naming=True)
                     if not _already_applied:
                         req_hash = _check_hash_conflict(
                             rel=rel,
@@ -1731,7 +1740,7 @@ def validate_and_apply_batch(
                     f"operation[{idx}] project_update 超出字符上限 ({len(raw_managed)} > {MAX_PROJECT_MANAGED_CHARS})"
                 )
             rel, slug = _resolve_project_note_rel(config, project)
-            target = _assert_safe_profile_subpath(config, rel)
+            target = _assert_safe_profile_subpath(config, rel, check_naming=True)
             expected_hash = str(op.get("expected_hash") or "").strip()
             ev_level = _resolve_evidence_level(op.get("evidence_level"), matched_events, idx)
             op["project"] = slug
@@ -2077,7 +2086,7 @@ def validate_and_apply_batch(
                         else:
                             seq = _allocate_next_seq(config, note_type)
                             rel = f"{_LONGTERM_DIRS[note_type]}/{_build_new_note_filename(note_type, title, seq=seq)}"
-                        target = _assert_safe_profile_subpath(config, rel)
+                        target = _assert_safe_profile_subpath(config, rel, check_naming=True)
                         op["_resolved_rel"] = rel
                         op["_resolved_target"] = target
                     else:
