@@ -522,6 +522,44 @@ def _find_merge_target_path(config: AppConfig, merge_into: str) -> str | None:
     return norm_match
 
 
+# fact 未显式给 merge_into 时，按 section_key 首段路由到大类页。
+# 复盘模型常漏 merge_into（实测把「工具.模型接入」写成新开 FACT-04），
+# 而 ADR-13 的口径是「Facts 收进三本大类页，装不下才新开」。
+_SECTION_ROOT_TO_PAGE = {
+    # review_system.md 允许的 8 个顶层 section_key 一律并进三本大类页
+    "工作": "工作",
+    "工具": "工作",
+    "桌面": "工作",
+    "通道": "工作",
+    "自主行动": "工作",
+    "记忆系统": "工作",
+    "人格": "工作",
+    "环境": "工作",
+    "设备": "工作",
+    "日常": "日常",
+    "生活": "日常",
+    "健康": "日常",
+    "作息": "日常",
+    "创意": "创意",
+    "灵感": "创意",
+    "创作": "创意",
+}
+
+
+def _find_section_root_target(config: AppConfig, note_type: str, section_key: Any) -> str | None:
+    """fact 未给 merge_into 时，按 ``section_key`` 首段（如 工具.模型接入）路由到大类页。"""
+    if str(note_type or "").strip().lower() != "fact":
+        return None
+    raw = str(section_key or "").strip()
+    if not raw:
+        return None
+    root = re.split(r"[.。·/]", raw, maxsplit=1)[0].strip()
+    page = _SECTION_ROOT_TO_PAGE.get(root)
+    if not page:
+        return None
+    return _find_merge_target_path(config, page)
+
+
 def _find_exact_title_target_path(config: AppConfig, note_type: str, title: str) -> str | None:
     """按标题/stem 精确匹配同目录下的既有笔记（entity/moc/state 亦匹配目标标准文件名）。"""
     clean_title = str(title or "").strip()
@@ -1671,6 +1709,8 @@ def validate_and_apply_batch(
                 if existing_rel is None and merge_into:
                     existing_rel = _find_merge_target_path(config, merge_into)
                 if existing_rel is None:
+                    existing_rel = _find_section_root_target(config, note_type, op.get("section_key"))
+                if existing_rel is None:
                     existing_rel = _find_exact_title_target_path(config, note_type, title)
 
                 if existing_rel is not None:
@@ -2079,6 +2119,8 @@ def validate_and_apply_batch(
                         locked_rel = _find_existing_fact_key_path(config, fact_key) if fact_key else None
                         if locked_rel is None and merge_into:
                             locked_rel = _find_merge_target_path(config, merge_into)
+                        if locked_rel is None:
+                            locked_rel = _find_section_root_target(config, note_type, op.get("section_key"))
                         if locked_rel is None:
                             locked_rel = _find_exact_title_target_path(config, note_type, title)
                         if locked_rel is not None:

@@ -148,6 +148,34 @@ def test_write_note_primitive_keeps_free_title(tmp_path: Path) -> None:
     assert (cfg.profile_dir / res["path"]).exists()
 
 
+def test_fact_section_root_routes_to_big_page(tmp_path: Path) -> None:
+    """fact 没给 merge_into 时，按 section_key 首段并进三本大类页，不新建。"""
+    from agentbrain.proactive_apply import _find_section_root_target
+
+    cfg, _, _ = _make_env(tmp_path)
+    facts = cfg.profile_dir / "20_LongTerm/Facts"
+    (facts / "FACT-01-工作.md").write_text(
+        "---\ntype: fact\ntitle: 工作\nproactive_owned: true\n---\n\n# 工作\n", encoding="utf-8"
+    )
+    (facts / "FACT-02-日常.md").write_text(
+        "---\ntype: fact\ntitle: 日常\nproactive_owned: true\n---\n\n# 日常\n", encoding="utf-8"
+    )
+
+    assert _find_section_root_target(cfg, "fact", "工具.模型接入") == (
+        "20_LongTerm/Facts/FACT-01-工作.md"
+    )
+    assert _find_section_root_target(cfg, "fact", "工作.汇报口径") == (
+        "20_LongTerm/Facts/FACT-01-工作.md"
+    )
+    assert _find_section_root_target(cfg, "fact", "日常.作息") == (
+        "20_LongTerm/Facts/FACT-02-日常.md"
+    )
+    # 非 fact 不路由
+    assert _find_section_root_target(cfg, "decision", "工具.模型接入") is None
+    # 首段不在映射表内则不猜，仍允许新建
+    assert _find_section_root_target(cfg, "fact", "杂项.某方面") is None
+
+
 def test_rename_rejects_invalid_longterm_target_name(tmp_path: Path) -> None:
     cfg, _, _ = _make_env(tmp_path)
     p = cfg.profile_dir / "20_LongTerm/Entities/STATE.md"
