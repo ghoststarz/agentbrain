@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -665,3 +666,59 @@ def rename_note(
         "file_renamed": file_renamed,
         "link_updates": link_updates,
     }
+
+
+_MANAGED_START = "<!-- agentbrain:managed:start -->"
+_MANAGED_END = "<!-- agentbrain:managed:end -->"
+
+
+def upsert_page_section(page_path: Path, title: str, section_key: str, content: str) -> bool:
+    """在已有大类页的受管块里就地插入/替换一个小节，返回是否有改动。
+
+    用于「非必要不新增」：MCP ``memory_write`` 这类只给标题与正文的入口，
+    命中已有大类页时把内容并成节，而不是另开一个 ``FACT-NN-`` 文件。
+    """
+    page_path = Path(page_path)
+    original = page_path.read_text(encoding="utf-8")
+    text = original.replace("\r\n", "\n")
+    if _MANAGED_START not in text or _MANAGED_END not in text:
+        raise ValueError(f"目标页缺少受管块，不能就地合并: {page_path.name}")
+
+    start = text.index(_MANAGED_START) + len(_MANAGED_START)
+    end = text.index(_MANAGED_END)
+    head, body, tail = text[:start], text[start:end], text[end:]
+    lines = body.split("\n")
+
+    marker = f"<!-- section_key: {section_key} -->"
+    block = f"### {title}\n{marker}\n\n{content.strip()}\n"
+
+    idx = next((i for i, ln in enumerate(lines) if ln.strip() == marker), None)
+    if idx is not None:
+        h = idx
+        while h >= 0 and not lines[h].startswith("### "):
+            h -= 1
+        if h < 0:
+            raise ValueError(f"小节标记上方找不到标题行: {section_key}")
+        e = idx + 1
+        while e < len(lines) and not (lines[e].startswith("### ") or lines[e].startswith("## ")):
+            e += 1
+        lines[h:e] = block.split("\n")
+    else:
+        anchor = next((i for i, ln in enumerate(lines) if ln.strip() == "## 关联"), None)
+        if anchor is None:
+            lines.extend(["", *block.split("\n")])
+        else:
+            lines[anchor:anchor] = [*block.split("\n"), ""]
+
+    updated = head + "\n".join(lines) + tail
+    updated = re.sub(
+        r"^updated:.*$",
+        f"updated: '{date.today().isoformat()}'",
+        updated,
+        count=1,
+        flags=re.M,
+    )
+    if updated == text:
+        return False
+    atomic_write_text(page_path, updated)
+    return True

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -12,7 +14,10 @@ from mcp.types import ToolAnnotations
 
 from agentbrain.acl import AuthError, AuthIdentity, authenticate_bearer
 from agentbrain.config import AppConfig
-from agentbrain.links import normalize_note_title
+from agentbrain.index import reindex
+from agentbrain.links import normalize_note_title, upsert_page_section
+from agentbrain.proactive_apply import _find_merge_target_path, _find_section_root_target
+from agentbrain.render import get_current_revision
 from agentbrain.server import BrokerService
 
 
@@ -92,6 +97,8 @@ def create_mcp_server(config: AppConfig, client_id: str = "codex") -> MCPServer:
         supersedes: str | None = None,
         fact_key: str | None = None,
         title: str | None = None,
+        section_key: str | None = None,
+        merge_into: str | None = None,
     ) -> str:
         effective_title = title
         if not effective_title:
@@ -101,6 +108,40 @@ def create_mcp_server(config: AppConfig, client_id: str = "codex") -> MCPServer:
                 else ""
             )
             effective_title = first_line[:60] or None
+
+        # 非必要不新增：fact 命中已有大类页时就地并节，不另开 FACT-NN。
+        # 显式写了 FACT-NN- 前缀或给了 fact_key 的，视为确实要独立成页，保持原语义。
+        if (
+            str(type or "").strip().lower() == "fact"
+            and effective_title
+            and not fact_key
+            and not re.match(r"^FACT-\d{2}-", effective_title)
+        ):
+            rel = None
+            if merge_into:
+                rel = _find_merge_target_path(config, merge_into)
+            if rel is None:
+                rel = _find_section_root_target(config, "fact", section_key)
+            if rel is None:
+                rel = _find_merge_target_path(config, effective_title)
+            if rel is None:
+                rel = _find_merge_target_path(config, "工作")
+            if rel is not None:
+                page_title = Path(rel).stem.split("-", 2)[-1]
+                key = str(section_key or "").strip() or f"{page_title}.{effective_title}"
+                if upsert_page_section(config.profile_dir / rel, effective_title, key, content):
+                    reindex(config)
+                return _to_json(
+                    {
+                        "ok": True,
+                        "path": rel,
+                        "title": effective_title,
+                        "merged": True,
+                        "section_key": key,
+                        "revision": get_current_revision(config),
+                    }
+                )
+
         if effective_title:
             title = normalize_note_title(config.profile_dir, type, effective_title)
         return _to_json(
