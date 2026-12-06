@@ -89,6 +89,10 @@ JOB_STATUS_DEAD = "dead"
 ACTIVE_JOB_STATUSES = (JOB_STATUS_PENDING, JOB_STATUS_RUNNING, JOB_STATUS_RETRY_WAIT)
 NIGHTLY_JOB_TYPES = ("nightly", "nightly_work", "nightly_diary")
 
+# dead 夜间任务自动复活护栏：默认冷却 30 分钟，单窗口单任务最多自动复活 3 次
+DEAD_NIGHTLY_RESURRECT_COOLDOWN_SECONDS = 1800
+DEAD_NIGHTLY_MAX_RESURRECTS = 3
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS scheduler_meta (
     key TEXT PRIMARY KEY,
@@ -176,7 +180,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     result_summary_json TEXT,
     created_at_utc TEXT NOT NULL,
     created_at_us INTEGER NOT NULL,
-    finished_at_us INTEGER
+    finished_at_us INTEGER,
+    resurrect_count INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status_retry
@@ -465,6 +470,8 @@ class ProactiveStore:
         job_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
         if "last_error_at_utc" not in job_cols:
             conn.execute("ALTER TABLE jobs ADD COLUMN last_error_at_utc TEXT")
+        if "resurrect_count" not in job_cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN resurrect_count INTEGER NOT NULL DEFAULT 0")
         arch_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(archive_log)").fetchall()}
         if "kind" not in arch_cols:
             conn.execute("ALTER TABLE archive_log ADD COLUMN kind TEXT NOT NULL DEFAULT 'file'")
@@ -749,9 +756,41 @@ class ProactiveStore:
         ).fetchone()
         return int(row["completed_human_turns"]) if row is not None else 0
 
-    def tick(self, *, include_historical: bool = False) -> TickResult:
-        """在启动或定时 tick 时按时间顺序追平已关闭夜间窗口并检测迟到数据。"""
+    def _nightly_allowed_for_role(self) -> bool:
+        """ADR-09 双机防重：仅 primary 节点默认创建夜间任务；非 primary 需 memory.local.yaml 显式开启 nightly_enabled: true。"""
         if not self.config.nightly_enabled:
+            return False
+        app_cfg = self._app_config
+        if app_cfg is None:
+            return True
+        role = str(getattr(app_cfg.broker, "role", "primary") or "primary").strip().lower()
+        if role == "primary":
+            return True
+        local_path = app_cfg.broker.memory_local_path
+        if local_path is None:
+            local_path = app_cfg.broker_config_path.parent / "memory.local.yaml"
+        if not local_path.is_file():
+            return False
+        try:
+            import yaml
+
+            raw = yaml.safe_load(local_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return False
+        if not isinstance(raw, dict):
+            return False
+        pro = raw.get("proactive")
+        return isinstance(pro, dict) and pro.get("nightly_enabled") is True
+
+    def tick(
+        self,
+        *,
+        include_historical: bool = False,
+        dead_resurrect_cooldown_seconds: int = DEAD_NIGHTLY_RESURRECT_COOLDOWN_SECONDS,
+        dead_max_resurrects: int = DEAD_NIGHTLY_MAX_RESURRECTS,
+    ) -> TickResult:
+        """在启动或定时 tick 时按时间顺序追平已关闭夜间窗口并检测迟到数据。"""
+        if not self._nightly_allowed_for_role():
             return TickResult(
                 windows_checked=0,
                 windows_skipped_empty=0,
@@ -934,10 +973,14 @@ class ProactiveStore:
                 )
 
             # 3. 兜底补齐：窗口存在、当前 revision 还没完成
-            #    3a) 若同 window_id + 同 last_revision 的某路 nightly 任务处于 dead，则只原位复位失败的那一路为 pending
+            #    3a) 若同 window_id + 同 last_revision 的某路 nightly 任务处于 dead，
+            #        在满足冷却期且未超最大复活次数上限时，只原位复位失败的那一路为 pending
+            cooldown_us = max(0, int(dead_resurrect_cooldown_seconds)) * 1_000_000
+            max_resurrects = int(dead_max_resurrects)
             dead_nightly = conn.execute(
                 """
-                SELECT j.id, j.job_type, j.window_id, j.revision, j.last_error
+                SELECT j.id, j.job_type, j.window_id, j.revision, j.last_error,
+                       j.finished_at_us, j.resurrect_count
                 FROM nightly_windows nw
                 JOIN jobs j
                   ON j.job_type IN ('nightly', 'nightly_work', 'nightly_diary')
@@ -957,6 +1000,13 @@ class ProactiveStore:
                 """
             ).fetchall()
             for drow in dead_nightly:
+                resurrect_cnt = int(drow["resurrect_count"] or 0)
+                if max_resurrects >= 0 and resurrect_cnt >= max_resurrects:
+                    continue
+                finished_at_us = drow["finished_at_us"]
+                if cooldown_us > 0 and finished_at_us is not None:
+                    if (now_us - int(finished_at_us)) < cooldown_us:
+                        continue
                 dead_job_id = int(drow["id"])
                 dead_job_type = str(drow["job_type"])
                 cur = conn.execute(
@@ -964,6 +1014,7 @@ class ProactiveStore:
                     UPDATE jobs
                     SET status = ?,
                         attempts = 0,
+                        resurrect_count = resurrect_count + 1,
                         lease_token = NULL,
                         worker_id = NULL,
                         lease_expires_at_us = NULL,
@@ -1017,7 +1068,6 @@ class ProactiveStore:
                       WHERE j.job_type IN ('nightly', 'nightly_work', 'nightly_diary')
                         AND j.window_id = nw.window_id
                         AND j.revision = nw.last_revision
-                        AND j.status != 'dead'
                   )
                 ORDER BY nw.window_end_us ASC, nw.window_id ASC
                 """
@@ -1392,6 +1442,16 @@ class ProactiveStore:
                         prev.window_id < j.window_id
                         OR (prev.window_id = j.window_id AND prev.revision < j.revision)
                     )
+              )
+          )
+          AND (
+              j.job_type != 'nightly_diary'
+              OR NOT EXISTS (
+                  SELECT 1 FROM jobs work
+                  WHERE work.job_type = 'nightly_work'
+                    AND work.window_id = j.window_id
+                    AND work.revision = j.revision
+                    AND work.status IN ('pending', 'running', 'retry_wait')
               )
           )
         ORDER BY
@@ -2091,14 +2151,26 @@ class ProactiveStore:
                 "jobs": jobs,
             }
 
-    def prune_events(self, *, retention_days: int | None = None) -> int:
-        """清理超过保留期且已被所有相关任务安全消费的事件；绝不删除待处理证据。"""
+    def prune_events(
+        self,
+        *,
+        retention_days: int | None = None,
+        vacuum_threshold: int = 50,
+    ) -> int:
+        """清理超过保留期且已被所有相关任务安全消费的事件；绝不删除待处理证据。
+
+        修复线上持续 events_pruned=0 的三个原因：
+        1. 只聊了 1–4 轮（不满增量批）的过期会话不再因 turn_seq > last_reviewed_turn 永久锁死；
+        2. qualifies_nightly=0 或早于所有已建夜间窗口（含非 primary / 关闭夜间调度）的过期事件不再因缺少 nightly_windows 行永久滞留；
+        3. 大批量清理（>= vacuum_threshold）后执行 VACUUM 回收 SQLite 文件体积。
+        """
         days = retention_days if retention_days is not None else self.config.retention_days
         cutoff_us = dt_to_us(self.clock.now_utc() - dt.timedelta(days=days))
         with self._tx() as conn:
-            # 1. 若存在任何未完成夜间窗口，禁止删除落在该窗口内的事件
-            # 2. 若任何未完成增量批次尚未覆盖某事件，禁止删除
-            # 3. 若某事件发生晚于所有已关闭夜间窗口的结束时间，禁止删除（可能属于未关闭窗口）
+            # 1. 若存在任何活跃增量任务覆盖该事件，禁止删除
+            # 2. 若该 countable 事件已排入增量批次但尚未复盘完成，禁止删除
+            # 3. 若该事件落在任何未完成的夜间窗口内，禁止删除
+            # 4. 其余：不参与夜间、或所属夜间窗口已完成、或早于所有已建夜间窗口（历史/无夜间节点）的超期事件均可清理
             cur = conn.execute(
                 """
                 DELETE FROM events
@@ -2116,19 +2188,43 @@ class ProactiveStore:
                       WHERE sc.client = events.client
                         AND sc.session_id = events.session_id
                         AND events.countable = 1
+                        AND events.turn_seq <= sc.last_scheduled_turn
                         AND events.turn_seq > sc.last_reviewed_turn
                   )
-                  AND EXISTS (
+                  AND NOT EXISTS (
                       SELECT 1 FROM nightly_windows nw
-                      WHERE events.occurred_at_us >= nw.window_start_us
+                      WHERE events.qualifies_nightly = 1
+                        AND events.occurred_at_us >= nw.window_start_us
                         AND events.occurred_at_us < nw.window_end_us
-                        AND nw.status IN ('skipped_empty', 'completed')
-                        AND nw.last_revision = nw.completed_revision
+                        AND (
+                            nw.status NOT IN ('skipped_empty', 'completed')
+                            OR nw.last_revision != nw.completed_revision
+                        )
+                  )
+                  AND (
+                      events.qualifies_nightly = 0
+                      OR EXISTS (
+                          SELECT 1 FROM nightly_windows nw
+                          WHERE events.occurred_at_us >= nw.window_start_us
+                            AND events.occurred_at_us < nw.window_end_us
+                            AND nw.status IN ('skipped_empty', 'completed')
+                            AND nw.last_revision = nw.completed_revision
+                      )
+                      OR NOT EXISTS (
+                          SELECT 1 FROM nightly_windows nw
+                          WHERE events.occurred_at_us >= nw.window_start_us
+                      )
                   )
                 """,
                 (cutoff_us,),
             )
-            return cur.rowcount
+            deleted = int(cur.rowcount)
+
+        if deleted > 0 and vacuum_threshold > 0 and deleted >= vacuum_threshold:
+            with contextlib.suppress(sqlite3.Error):
+                with self._read() as conn:
+                    conn.execute("VACUUM")
+        return deleted
 
     def try_acquire_runner_lease(
         self,

@@ -16,15 +16,18 @@ from typing import Any
 from agentbrain.config import AppConfig, RetrievalConfig
 from agentbrain.index import (
     _ensure_chunks_columns,
+    _ensure_diary_tables,
     _ensure_notes_columns,
     connect_db,
     touch_sections_access,
 )
-from agentbrain.segment import segment_query, segment_text
+from agentbrain.segment import CJK_STOP_TOKENS, segment_query, segment_text
 
 _logger = logging.getLogger(__name__)
 
-_IDENTIFIER_SPAN_RE = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
+_IDENTIFIER_SPAN_RE = re.compile(r"[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*")
+_MAX_QUERY_TOKENS = 28
+_EXPIRED_MULTIPLIER = 0.15
 
 
 @dataclass(frozen=True)
@@ -43,9 +46,11 @@ class CandidateHit:
     summary: str = ""
     updated: str = ""
     section_keys: tuple[tuple[str, str], ...] = ()
+    demoted: bool = False
 
 
-_MANAGED_MARKER_RE = re.compile(r"<!--\s*agentbrain:managed:(?:start|end)\s*-->")
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_DEPRECATED_QUOTE_LINE_RE = re.compile(r"^\s*>\s*(?:\*\*|__)?已废止.*$", re.MULTILINE)
 _HEADING_PREFIX_RE = re.compile(r"^#{1,6}\s*")
 
 # 已确认过表结构的库路径。`_ensure_chunks_columns()` 里有 PRAGMA table_info 与
@@ -70,8 +75,9 @@ def _ensure_chunks_columns_cached(conn: sqlite3.Connection) -> None:
 
 
 def _clean_summary_text(text: str) -> str:
-    """把受管块标记、标题行、多余空白从摘要里剔掉，避免注入出一行 `<!-- ... -->`。"""
-    cleaned = _MANAGED_MARKER_RE.sub(" ", str(text or ""))
+    """把所有 HTML 注释、`> 已废止...` 行与多余空白从摘要里剔掉，避免注入出注释残渣。"""
+    cleaned = _HTML_COMMENT_RE.sub(" ", str(text or ""))
+    cleaned = _DEPRECATED_QUOTE_LINE_RE.sub("", cleaned)
     cleaned = " ".join(cleaned.split()).strip()
     return cleaned
 
@@ -189,8 +195,9 @@ def _compute_validity(valid_to: str | None, today: dt.date) -> float:
 
 
 def _strip_leading_non_body(text: str, title: str | None = None) -> str:
-    """跳过 frontmatter 残渣、前导笔记标题与 Markdown 标题行，提取正文内容。"""
-    lines = text.splitlines()
+    """跳过 frontmatter 残渣、HTML 注释、`> 已废止` 行、前导笔记标题与 Markdown 标题行，提取正文内容。"""
+    cleaned = _HTML_COMMENT_RE.sub("", str(text or ""))
+    lines = cleaned.splitlines()
     idx = 0
     if lines and lines[0].strip() == "---":
         idx = 1
@@ -207,6 +214,8 @@ def _strip_leading_non_body(text: str, title: str | None = None) -> str:
             continue
         if stripped.startswith("#"):
             continue
+        if _DEPRECATED_QUOTE_LINE_RE.match(stripped):
+            continue
         if not body_lines and norm_title and stripped == norm_title:
             continue
         body_lines.append(stripped)
@@ -214,7 +223,12 @@ def _strip_leading_non_body(text: str, title: str | None = None) -> str:
     if body_lines:
         return "\n".join(body_lines)
 
-    compact = " ".join(line.strip() for line in lines if line.strip())
+    fallback_lines = [
+        line.strip()
+        for line in lines[idx:]
+        if line.strip() and not _DEPRECATED_QUOTE_LINE_RE.match(line.strip())
+    ]
+    compact = " ".join(fallback_lines)
     compact = re.sub(r"^#+\s*", "", compact)
     return compact
 
@@ -352,26 +366,48 @@ def _token_title_weight(
     return weight
 
 
+def _cap_query_tokens(tokens: list[str], max_tokens: int = _MAX_QUERY_TOKENS) -> list[str]:
+    """长查询保护：token 超过上限时，按区分度（复合标识符 > 含数字/长 ASCII > CJK）截断保留 Top N。"""
+    if len(tokens) <= max_tokens:
+        return tokens
+
+    def _priority(item: tuple[int, str]) -> tuple[int, int, int]:
+        idx, tok = item
+        is_compound = 1 if (tok.isascii() and any(c in tok for c in "-_.")) else 0
+        has_digit = 1 if (tok.isascii() and any(c.isdigit() for c in tok)) else 0
+        tier = 3 if is_compound else (2 if has_digit else (1 if tok.isascii() else 0))
+        return (-tier, -len(tok), idx)
+
+    indexed = list(enumerate(tokens))
+    top_indexed = sorted(indexed, key=_priority)[:max_tokens]
+    top_indexed.sort(key=lambda pair: pair[0])
+    return [tok for _, tok in top_indexed]
+
+
 def recall_trigger(
     conn: sqlite3.Connection,
     query: str,
     *,
     cooldown_blocked: AbstractSet[str] = frozenset(),
+    ret_cfg: RetrievalConfig | None = None,
+    today: dt.date | None = None,
 ) -> list[CandidateHit]:
-    """Trigger 精确触发召回：支持 keys 任一命中、keys2 消歧及 order 升序排序。"""
+    """Trigger 精确触发召回：支持 keys/keys2、废止/过期降权、order 排序与批量首 chunk 查询。"""
     if not query or not query.strip():
         return []
 
+    ref_date = today or dt.date.today()
+    superseded_penalty = ret_cfg.superseded_penalty if ret_cfg is not None else 0.3
     query_lower = query.lower()
     rows = conn.execute(
         """
-        SELECT id, path, title, type, updated, keys_json, keys2_json, trigger_order, fm_json
+        SELECT id, path, title, type, updated, valid_to, keys_json, keys2_json, trigger_order, fm_json
         FROM notes
         WHERE keys_json IS NOT NULL AND keys_json != '[]'
         """
     ).fetchall()
 
-    hits: list[CandidateHit] = []
+    matched_rows: list[sqlite3.Row] = []
     for row in rows:
         path = str(row["path"])
         if path in cooldown_blocked:
@@ -395,13 +431,36 @@ def recall_trigger(
             if not any(_key_matches_query(str(k2), query, query_lower) for k2 in keys2):
                 continue
 
+        matched_rows.append(row)
+
+    if not matched_rows:
+        return []
+
+    # 单次批量查首 chunk，消除 N+1
+    matched_nids = [int(r["id"]) for r in matched_rows]
+    placeholders = ",".join("?" for _ in matched_nids)
+    first_chunk_by_nid: dict[int, str] = {}
+    chunk_rows = conn.execute(
+        f"""
+        SELECT note_id, text
+        FROM chunks
+        WHERE note_id IN ({placeholders})
+        ORDER BY note_id ASC, idx ASC
+        """,
+        matched_nids,
+    ).fetchall()
+    for crow in chunk_rows:
+        cnid = int(crow["note_id"])
+        if cnid not in first_chunk_by_nid:
+            first_chunk_by_nid[cnid] = str(crow["text"])
+
+    hits: list[CandidateHit] = []
+    for row in matched_rows:
         nid = int(row["id"])
+        path = str(row["path"])
         title = str(row["title"])
-        chunk_row = conn.execute(
-            "SELECT text FROM chunks WHERE note_id = ? ORDER BY idx ASC LIMIT 1",
-            (nid,),
-        ).fetchone()
-        excerpt = _make_excerpt(str(chunk_row["text"]), title=title) if chunk_row else title
+        first_text = first_chunk_by_nid.get(nid)
+        excerpt = _make_excerpt(first_text, title=title) if first_text is not None else title
         try:
             fm = json.loads(row["fm_json"] or "{}")
             if not isinstance(fm, dict):
@@ -412,25 +471,36 @@ def recall_trigger(
         updated = str(row["updated"] or "")
         order = int(row["trigger_order"]) if row["trigger_order"] is not None else 100
         clamped_order = max(0, min(order, 200))
-        score = round(1.2 + 0.6 * (1.0 - clamped_order / 200.0), 4)
+        score = 1.2 + 0.6 * (1.0 - clamped_order / 200.0)
+
+        superseded_by = fm.get("superseded_by")
+        validity_v = _compute_validity(row["valid_to"], ref_date)
+        demoted = False
+        if superseded_by:
+            score *= superseded_penalty
+            demoted = True
+        if validity_v == 0.0:
+            score *= _EXPIRED_MULTIPLIER
+            demoted = True
 
         hits.append(
             CandidateHit(
                 note_id=nid,
                 path=path,
-                title=str(row["title"]),
+                title=title,
                 note_type=row["type"] or "note",
-                score=score,
+                score=round(score, 4),
                 excerpt=excerpt,
                 source="trigger",
                 trigger_order=order,
                 weak_evidence=False,
                 summary=summary,
                 updated=updated,
+                demoted=demoted,
             )
         )
 
-    hits.sort(key=lambda h: (h.trigger_order, h.path))
+    hits.sort(key=lambda h: (1 if h.demoted else 0, h.trigger_order, h.path))
     return hits
 
 
@@ -441,10 +511,20 @@ def recall_fts(
     ret_cfg: RetrievalConfig,
     today: dt.date | None = None,
 ) -> tuple[list[CandidateHit], bool]:
-    """FTS5 二元组召回：含 IDF、标题/标识符加权、活性衰减与弱证据回退。"""
-    fts_expr, _all_tokens, evidence_tokens = segment_query(query)
-    if not fts_expr or not evidence_tokens:
+    """FTS5 二元组召回：含长查询保护、单字 CJK 兼容、批量查库、乘性过期降权与封顶弱证据回退。"""
+    fts_expr, all_tokens, evidence_tokens = segment_query(query)
+    if not fts_expr:
         return [], False
+
+    is_single_cjk_only = not evidence_tokens and bool(all_tokens)
+    raw_active = evidence_tokens if evidence_tokens else all_tokens
+    active_tokens = _cap_query_tokens(raw_active, max_tokens=_MAX_QUERY_TOKENS)
+    if not active_tokens:
+        return [], False
+
+    if len(active_tokens) != len(raw_active):
+        joiner = " AND " if is_single_cjk_only else " OR "
+        fts_expr = joiner.join(f'"{t}"' for t in active_tokens)
 
     total_notes = int(conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0])
     if total_notes == 0:
@@ -452,7 +532,7 @@ def recall_fts(
 
     ref_date = today or dt.date.today()
     token_idfs: dict[str, float] = {
-        tok: _compute_token_idf(conn, tok, total_notes) for tok in evidence_tokens
+        tok: _compute_token_idf(conn, tok, total_notes) for tok in active_tokens
     }
 
     _ensure_chunks_columns_cached(conn)
@@ -470,23 +550,29 @@ def recall_fts(
     if not matched_rows:
         return [], False
 
-    note_rows_cache: dict[int, sqlite3.Row | None] = {}
+    # 单次批量查 notes 与 links 入度，消除 N+1
+    candidate_nids = sorted({int(row["note_id"]) for row in matched_rows})
+    placeholders = ",".join("?" for _ in candidate_nids)
+    note_rows_cache: dict[int, sqlite3.Row] = {}
     note_title_tokens_cache: dict[int, tuple[set[str], set[str]]] = {}
+    for nrow in conn.execute(
+        f"SELECT * FROM notes WHERE id IN ({placeholders})",
+        candidate_nids,
+    ).fetchall():
+        nid = int(nrow["id"])
+        note_rows_cache[nid] = nrow
+        title = str(nrow["title"])
+        note_title_tokens_cache[nid] = (
+            set(segment_text(title)),
+            _extract_title_id_tokens(title),
+        )
 
-    def _get_note_and_title_tokens(nid: int) -> tuple[sqlite3.Row | None, set[str], set[str]]:
-        if nid not in note_rows_cache:
-            nrow = conn.execute("SELECT * FROM notes WHERE id = ?", (nid,)).fetchone()
-            note_rows_cache[nid] = nrow
-            if nrow is not None:
-                title = str(nrow["title"])
-                note_title_tokens_cache[nid] = (
-                    set(segment_text(title)),
-                    _extract_title_id_tokens(title),
-                )
-            else:
-                note_title_tokens_cache[nid] = (set(), set())
-        t_toks, t_id_toks = note_title_tokens_cache[nid]
-        return note_rows_cache[nid], t_toks, t_id_toks
+    in_degree_map: dict[int, int] = {}
+    for drow in conn.execute(
+        f"SELECT dst_id, COUNT(*) AS cnt FROM links WHERE dst_id IN ({placeholders}) GROUP BY dst_id",
+        candidate_nids,
+    ).fetchall():
+        in_degree_map[int(drow["dst_id"])] = int(drow["cnt"])
 
     note_best_chunk: dict[int, tuple[float, str]] = {}
     note_best_bm25: dict[int, tuple[float, str]] = {}
@@ -495,14 +581,14 @@ def recall_fts(
 
     for row in matched_rows:
         nid = int(row["note_id"])
-        nrow, title_tokens, title_id_tokens = _get_note_and_title_tokens(nid)
+        nrow = note_rows_cache.get(nid)
         if nrow is None:
             continue
-
+        title_tokens, title_id_tokens = note_title_tokens_cache[nid]
         sec_key = str(row["section_key"] or "").strip()
 
         seg_tokens = set(str(row["seg"]).split())
-        hit_tokens = {t for t in evidence_tokens if t in seg_tokens}
+        hit_tokens = {t for t in active_tokens if t in seg_tokens}
         chunk_c = sum(
             token_idfs.get(t, 0.0) * _token_title_weight(t, title_tokens, title_id_tokens)
             for t in hit_tokens
@@ -526,19 +612,28 @@ def recall_fts(
             return ()
         return (ref,)
 
+    # 长查询温和饱和：token 超过 12 个时按 sqrt(12 / N) 压缩 evidence_c，防无关长文靠凑高频词霸榜
+    long_query_scale = (
+        1.0 / math.sqrt(len(active_tokens) / 12.0) if len(active_tokens) > 12 else 1.0
+    )
+
     scored_hits: list[CandidateHit] = []
     for nid, matched_toks in note_matched_tokens.items():
-        note_row, title_tokens, title_id_tokens = _get_note_and_title_tokens(nid)
+        note_row = note_rows_cache.get(nid)
         if note_row is None:
             continue
+        title_tokens, title_id_tokens = note_title_tokens_cache[nid]
 
         raw_evidence_c = sum(token_idfs.get(t, 0.0) for t in matched_toks)
         if raw_evidence_c < ret_cfg.min_evidence:
             continue
 
-        evidence_c = sum(
-            token_idfs.get(t, 0.0) * _token_title_weight(t, title_tokens, title_id_tokens)
-            for t in matched_toks
+        evidence_c = (
+            sum(
+                token_idfs.get(t, 0.0) * _token_title_weight(t, title_tokens, title_id_tokens)
+                for t in matched_toks
+            )
+            * long_query_scale
         )
 
         fm = json.loads(note_row["fm_json"])
@@ -558,14 +653,12 @@ def recall_fts(
         )
         validity_v = _compute_validity(note_row["valid_to"], ref_date)
 
-        in_deg_row = conn.execute(
-            "SELECT COUNT(*) FROM links WHERE dst_id = ?",
-            (nid,),
-        ).fetchone()
-        in_degree = int(in_deg_row[0]) if in_deg_row else 0
+        in_degree = in_degree_map.get(nid, 0)
         hub_h = min(1.0, in_degree / 10.0)
 
-        base_score = (evidence_c * activity_a) + 0.30 * hub_h + 0.10 * validity_v
+        base_score = (evidence_c * activity_a) + 0.30 * hub_h + 0.10
+        if validity_v == 0.0:
+            base_score *= _EXPIRED_MULTIPLIER
         final_score = base_score * ret_cfg.superseded_penalty if superseded_by else base_score
 
         excerpt = _make_excerpt(note_best_chunk[nid][1], title=str(note_row["title"]))
@@ -597,15 +690,19 @@ def recall_fts(
                 continue
             raw_bm25 = max(0.0, -bm25_rank)
             if max_raw > 0.0:
-                norm_score = round(max(1e-6, raw_bm25 / max_raw), 6)
+                norm_score = min(0.5, max(1e-6, 0.5 * (raw_bm25 / max_raw)))
             else:
-                norm_score = round(1.0 / (idx + 2), 6)
+                norm_score = min(0.5, 0.5 / (idx + 1))
             try:
                 fm_weak = json.loads(note_row["fm_json"] or "{}")
                 if not isinstance(fm_weak, dict):
                     fm_weak = {}
             except (TypeError, json.JSONDecodeError):
                 fm_weak = {}
+            if fm_weak.get("superseded_by"):
+                norm_score *= ret_cfg.superseded_penalty
+            if _compute_validity(note_row["valid_to"], ref_date) == 0.0:
+                norm_score *= _EXPIRED_MULTIPLIER
             weak_excerpt = _make_excerpt(best_text, title=str(note_row["title"]))
             scored_hits.append(
                 CandidateHit(
@@ -613,7 +710,7 @@ def recall_fts(
                     path=str(note_row["path"]),
                     title=str(note_row["title"]),
                     note_type=note_row["type"] or "note",
-                    score=norm_score,
+                    score=round(norm_score, 6),
                     excerpt=weak_excerpt,
                     source="fts_weak",
                     weak_evidence=True,
@@ -622,6 +719,7 @@ def recall_fts(
                     section_keys=_best_section_ref(nid),
                 )
             )
+        scored_hits.sort(key=lambda h: (h.score, h.updated), reverse=True)
     else:
         scored_hits.sort(key=lambda h: (h.score, h.updated), reverse=True)
 
@@ -660,20 +758,64 @@ def rank_and_budget(
     budget_limit: int,
     cooldown_blocked: AbstractSet[str] = frozenset(),
     evidence_bypassed: bool = False,
+    include_connected: bool = True,
+    include_excerpt: bool = True,
 ) -> dict[str, Any]:
-    """合并 Trigger 命中与 FTS 兜底命中，去重补齐至 k 条并执行图谱扩散与预算裁剪。"""
+    """合并 Trigger 命中与 FTS 兜底命中，防 trigger 霸榜，去重补齐至 k 条并执行图谱扩散与预算裁剪。"""
+    active_triggers: list[CandidateHit] = []
+    demoted_triggers: list[CandidateHit] = []
+    seen_trig: set[str] = set()
+    for hit in trigger_hits:
+        if hit.path in cooldown_blocked or hit.path in seen_trig:
+            continue
+        seen_trig.add(hit.path)
+        if hit.demoted:
+            demoted_triggers.append(hit)
+        else:
+            active_triggers.append(hit)
+
+    filtered_fts: list[CandidateHit] = []
+    seen_fts: set[str] = set()
+    for hit in fts_hits:
+        if hit.path in cooldown_blocked or hit.path in seen_fts:
+            continue
+        seen_fts.add(hit.path)
+        filtered_fts.append(hit)
+
+    active_trig_paths = {h.path for h in active_triggers}
+    non_trig_fts = [h for h in filtered_fts if h.path not in active_trig_paths]
+    trigger_cap = max(1, k // 2)
+
     seen_paths: set[str] = set()
     merged: list[CandidateHit] = []
 
-    for hit in trigger_hits:
-        if hit.path in cooldown_blocked or hit.path in seen_paths:
+    # 若未降权 trigger 与非 trigger FTS 总量超 k，限制 trigger 优先槽位不超过 max(1, k // 2)，
+    # 防止 3-5 条固定 1.5 分的 trigger 把高相关 FTS 全挤掉。
+    if len(active_triggers) > trigger_cap and (len(active_triggers) + len(non_trig_fts) > k):
+        primary_triggers = active_triggers[:trigger_cap]
+        overflow_triggers = active_triggers[trigger_cap:]
+    else:
+        primary_triggers = active_triggers
+        overflow_triggers = []
+
+    for hit in primary_triggers:
+        if hit.path in seen_paths:
             continue
         seen_paths.add(hit.path)
         merged.append(hit)
 
     if len(merged) < k:
-        for hit in fts_hits:
-            if hit.path in cooldown_blocked or hit.path in seen_paths:
+        for hit in filtered_fts:
+            if hit.path in seen_paths:
+                continue
+            seen_paths.add(hit.path)
+            merged.append(hit)
+            if len(merged) >= k:
+                break
+
+    if len(merged) < k:
+        for hit in (*overflow_triggers, *demoted_triggers):
+            if hit.path in seen_paths:
                 continue
             seen_paths.add(hit.path)
             merged.append(hit)
@@ -683,8 +825,9 @@ def rank_and_budget(
     seeds = merged[:k]
     materialized: list[dict[str, Any]] = []
     for cand in seeds:
-        connected = _fetch_connected(conn, cand.note_id) if hops >= 1 else []
+        connected = _fetch_connected(conn, cand.note_id) if (include_connected and hops >= 1) else []
         source = "fts_weak" if (cand.weak_evidence and cand.source != "trigger") else cand.source
+        excerpt_val = cand.excerpt if include_excerpt else ""
         item: dict[str, Any] = {
             "path": cand.path,
             "title": cand.title,
@@ -692,7 +835,7 @@ def rank_and_budget(
             "score": cand.score,
             "source": source,
             "summary": cand.summary or cand.excerpt[:100],
-            "excerpt": cand.excerpt,
+            "excerpt": excerpt_val,
             "updated": cand.updated,
             "connected": connected,
         }
@@ -734,6 +877,11 @@ def search_notes(
     k_override: int | None = None,
     hops_override: int | None = None,
     cooldown_blocked: AbstractSet[str] = frozenset(),
+    *,
+    include_connected: bool = True,
+    include_excerpt: bool = True,
+    note_types: list[str] | None = None,
+    path_prefix: str | None = None,
 ) -> dict[str, Any]:
     """执行三段式检索：Trigger 精确触发 -> FTS5 兜底补齐 -> 1 跳扩散与预算裁剪。"""
     db_path = config.broker.db_path
@@ -749,18 +897,51 @@ def search_notes(
         ret_cfg.hard_max_chars,
     )
 
+    allowed_types = (
+        {str(t).strip().lower() for t in note_types if str(t).strip()}
+        if note_types
+        else None
+    )
+    norm_prefix = (
+        str(path_prefix).replace("\\", "/").strip().lstrip("/")
+        if path_prefix
+        else ""
+    )
+
+    def _matches_filters(hit: CandidateHit) -> bool:
+        if allowed_types is not None and str(hit.note_type or "").strip().lower() not in allowed_types:
+            return False
+        if norm_prefix and not hit.path.replace("\\", "/").startswith(norm_prefix):
+            return False
+        return True
+
     with connect_db(db_path) as conn:
         total_notes = int(conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0])
+        rev_row = conn.execute(
+            "SELECT revision FROM rev WHERE scope = ?",
+            (config.memory.profile,),
+        ).fetchone()
+        current_rev = int(rev_row["revision"]) if rev_row else 0
         if total_notes == 0:
-            return {"hits": [], "truncated": False, "total_chars": 0}
+            return {"hits": [], "truncated": False, "total_chars": 0, "revision": current_rev}
 
-        trigger_hits = recall_trigger(conn, query, cooldown_blocked=cooldown_blocked)
+        trigger_hits = recall_trigger(
+            conn,
+            query,
+            cooldown_blocked=cooldown_blocked,
+            ret_cfg=ret_cfg,
+            today=ref_date,
+        )
         fts_hits, evidence_bypassed = recall_fts(
             conn,
             query,
             ret_cfg=ret_cfg,
             today=ref_date,
         )
+        if allowed_types is not None or norm_prefix:
+            trigger_hits = [h for h in trigger_hits if _matches_filters(h)]
+            fts_hits = [h for h in fts_hits if _matches_filters(h)]
+
         result = rank_and_budget(
             conn,
             trigger_hits,
@@ -770,7 +951,10 @@ def search_notes(
             budget_limit=budget_limit,
             cooldown_blocked=cooldown_blocked,
             evidence_bypassed=evidence_bypassed,
+            include_connected=include_connected,
+            include_excerpt=include_excerpt,
         )
+        result["revision"] = current_rev
         final_hit_list = list(result.get("hits") or [])
         hit_paths = [str(h["path"]) for h in final_hit_list if h.get("path")]
         now_us = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1_000_000)
@@ -798,6 +982,234 @@ def search_notes(
     if section_refs:
         touch_sections_access(config, section_refs, now_us=now_us)
     return result
+
+
+def search_diary(
+    config: AppConfig,
+    query: str,
+    *,
+    ledger: str = "all",
+    days: int | None = None,
+    k: int = 5,
+    max_chars: int = 600,
+    min_score: float = 0.48,
+    can_casual: bool = True,
+) -> dict[str, Any]:
+    """双轨情景记忆检索：查物理隔离的 `diary_fts`，做时间衰减、同日公私账互补配对与故事线正序输出。"""
+    db_path = config.broker.db_path
+    if not db_path.exists() or not str(query or "").strip():
+        return {"hits": [], "total_chars": 0, "truncated": False}
+
+    eff_k = max(1, int(k))
+    eff_max_chars = max(1, int(max_chars))
+    eff_min_score = float(min_score)
+    clean_ledger = str(ledger or "all").strip().lower()
+    if clean_ledger not in ("all", "public", "private"):
+        clean_ledger = "all"
+    if config.memory.diary_gate and not can_casual:
+        clean_ledger = "public"
+
+    fts_expr, all_tokens, evidence_tokens = segment_query(query)
+    if not fts_expr:
+        return {"hits": [], "total_chars": 0, "truncated": False}
+
+    is_single_cjk_only = not evidence_tokens and bool(all_tokens)
+    raw_active = evidence_tokens if evidence_tokens else all_tokens
+    active_tokens = _cap_query_tokens(raw_active, max_tokens=_MAX_QUERY_TOKENS)
+    if not active_tokens:
+        return {"hits": [], "total_chars": 0, "truncated": False}
+
+    if len(active_tokens) != len(raw_active):
+        joiner = " AND " if is_single_cjk_only else " OR "
+        fts_expr = joiner.join(f'"{t}"' for t in active_tokens)
+
+    half_life = max(
+        1.0,
+        float(getattr(config.memory.retrieval, "diary_half_life_days", 60.0)),
+    )
+    today = dt.date.today()
+    min_date_str = (
+        (today - dt.timedelta(days=max(0, int(days)))).isoformat()
+        if days is not None
+        else None
+    )
+
+    with connect_db(db_path) as conn:
+        _ensure_diary_tables(conn)
+        total_diary = int(conn.execute("SELECT COUNT(*) FROM diary_entries").fetchone()[0])
+        if total_diary == 0:
+            return {"hits": [], "total_chars": 0, "truncated": False}
+
+        where_clauses = ["diary_fts MATCH ?"]
+        params: list[Any] = [fts_expr]
+        if clean_ledger in ("public", "private"):
+            where_clauses.append("e.ledger = ?")
+            params.append(clean_ledger)
+        if min_date_str is not None:
+            where_clauses.append("e.entry_date >= ?")
+            params.append(min_date_str)
+
+        sql = f"""
+            SELECT
+                e.id, e.entry_date, e.time_hm, e.ledger, e.kind, e.content,
+                f.segmented_text, bm25(diary_fts) AS bm25_rank
+            FROM diary_fts f
+            JOIN diary_entries e ON e.id = f.entry_id
+            WHERE {' AND '.join(where_clauses)}
+            ORDER BY bm25(diary_fts) ASC
+            LIMIT 60
+        """
+        rows = conn.execute(sql, params).fetchall()
+        if not rows:
+            return {"hits": [], "total_chars": 0, "truncated": False}
+
+        # 归一化 BM25 并结合查询词覆盖率与时间衰减计算最终分数
+        raw_bm25_vals = [max(0.0, -float(r["bm25_rank"])) for r in rows]
+        max_bm25 = max(raw_bm25_vals) if raw_bm25_vals else 0.0
+        denom_tokens = max(1, min(len(active_tokens), 6))
+
+        scored_core: list[dict[str, Any]] = []
+        for idx, row in enumerate(rows):
+            seg_set = set(str(row["segmented_text"] or "").split())
+            hit_toks = [t for t in active_tokens if t in seg_set]
+            if not hit_toks:
+                continue
+            if len(active_tokens) >= 4 and len(hit_toks) < 2:
+                continue
+            coverage = min(1.0, len(hit_toks) / denom_tokens)
+            bm25_norm = (
+                (raw_bm25_vals[idx] / max_bm25)
+                if max_bm25 > 0.0
+                else (1.0 / (idx + 1))
+            )
+            relevance = 0.65 * coverage + 0.35 * bm25_norm
+
+            edate = _parse_date(str(row["entry_date"]))
+            age_days = max(0, (today - edate).days) if edate is not None else 0
+            decay = float(2.0 ** (-age_days / half_life))
+            score = round(relevance * decay, 4)
+            if score < eff_min_score:
+                continue
+
+            scored_core.append(
+                {
+                    "id": int(row["id"]),
+                    "entry_date": str(row["entry_date"]),
+                    "time_hm": str(row["time_hm"]),
+                    "ledger": str(row["ledger"]),
+                    "kind": str(row["kind"]),
+                    "content": str(row["content"]),
+                    "score": score,
+                    "paired": False,
+                    "seg_set": seg_set,
+                }
+            )
+
+        if not scored_core:
+            return {"hits": [], "total_chars": 0, "truncated": False}
+
+        scored_core.sort(key=lambda item: (item["score"], item["entry_date"], item["time_hm"]), reverse=True)
+        core_limit = min(3, eff_k)
+        selected_by_id: dict[int, dict[str, Any]] = {}
+        core_picks = scored_core[:core_limit]
+        for item in core_picks:
+            selected_by_id[item["id"]] = item
+
+        # 同日公私账互补配对（仅当允许读写双账本时启用）
+        query_token_set = {t for t in active_tokens if t not in CJK_STOP_TOKENS}
+        if clean_ledger == "all" and len(selected_by_id) < eff_k:
+            for core in core_picks:
+                if len(selected_by_id) >= eff_k:
+                    break
+                other_ledger = "private" if core["ledger"] == "public" else "public"
+                core_content_tokens = {
+                    t for t in core["seg_set"] if len(t) >= 2 and t not in CJK_STOP_TOKENS
+                }
+                match_pool = query_token_set | core_content_tokens
+                if not match_pool:
+                    continue
+                same_day_rows = conn.execute(
+                    """
+                    SELECT e.id, e.entry_date, e.time_hm, e.ledger, e.kind, e.content, f.segmented_text
+                    FROM diary_entries e
+                    JOIN diary_fts f ON f.entry_id = e.id
+                    WHERE e.entry_date = ? AND e.ledger = ?
+                    """,
+                    (core["entry_date"], other_ledger),
+                ).fetchall()
+                best_pair: tuple[int, dict[str, Any]] | None = None
+                for srow in same_day_rows:
+                    sid = int(srow["id"])
+                    if sid in selected_by_id:
+                        continue
+                    s_tokens = {
+                        t
+                        for t in str(srow["segmented_text"] or "").split()
+                        if len(t) >= 2 and t not in CJK_STOP_TOKENS
+                    }
+                    overlap = len(s_tokens & match_pool)
+                    if overlap <= 0:
+                        continue
+                    cand_pair = {
+                        "id": sid,
+                        "entry_date": str(srow["entry_date"]),
+                        "time_hm": str(srow["time_hm"]),
+                        "ledger": str(srow["ledger"]),
+                        "kind": str(srow["kind"]),
+                        "content": str(srow["content"]),
+                        "score": round(core["score"] * 0.85, 4),
+                        "paired": True,
+                    }
+                    if best_pair is None or overlap > best_pair[0]:
+                        best_pair = (overlap, cand_pair)
+                if best_pair is not None:
+                    selected_by_id[best_pair[1]["id"]] = best_pair[1]
+
+        # 若仍不足 k 条，补入剩余高分核心命中
+        if len(selected_by_id) < eff_k:
+            for item in scored_core[core_limit:]:
+                if item["id"] not in selected_by_id:
+                    selected_by_id[item["id"]] = item
+                    if len(selected_by_id) >= eff_k:
+                        break
+
+    # 按时间正序排列，形成成串故事线
+    ordered = sorted(
+        selected_by_id.values(),
+        key=lambda item: (item["entry_date"], item["time_hm"], item["id"]),
+    )[:eff_k]
+
+    final_hits: list[dict[str, Any]] = []
+    total_chars = 0
+    truncated = False
+    for item in ordered:
+        content = str(item["content"])
+        cost = len(content)
+        if final_hits and (total_chars + cost > eff_max_chars):
+            truncated = True
+            break
+        if not final_hits and cost > eff_max_chars:
+            content = content[: max(1, eff_max_chars - 1)] + "…"
+            cost = len(content)
+            truncated = True
+        final_hits.append(
+            {
+                "entry_date": item["entry_date"],
+                "time_hm": item["time_hm"],
+                "ledger": item["ledger"],
+                "kind": item["kind"],
+                "content": content,
+                "score": float(item["score"]),
+                "paired": bool(item["paired"]),
+            }
+        )
+        total_chars += cost
+
+    return {
+        "hits": final_hits,
+        "total_chars": total_chars,
+        "truncated": truncated,
+    }
 
 
 def filter_hits_for_inject(result: dict[str, Any], min_score: float) -> dict[str, Any]:

@@ -62,6 +62,7 @@ _FORBIDDEN_NAMES = frozenset({
     "memory.yaml",
     "broker.yaml",
     "tokens.yaml",
+    "box.md",
 })
 
 _FORBIDDEN_DIRS = ("30_Diary", "90_Archive", ".git", ".obsidian")
@@ -493,12 +494,17 @@ def _find_existing_fact_key_path(config: AppConfig, fact_key: str) -> str | None
     return None
 
 
-def _find_merge_target_path(config: AppConfig, merge_into: str) -> str | None:
-    """按 merge_into（标题或文件名）在 20_LongTerm 下查找目标合并笔记。"""
+def _find_merge_target_path(
+    config: AppConfig,
+    merge_into: str,
+    *,
+    sub_dir: str | None = None,
+) -> str | None:
+    """按 merge_into（标题或文件名）在 20_LongTerm（或指定子目录）下查找目标合并笔记。"""
     raw = str(merge_into or "").strip()
     if not raw:
         return None
-    lt_dir = config.profile_dir / "20_LongTerm"
+    lt_dir = config.profile_dir / (sub_dir or "20_LongTerm")
     if not lt_dir.exists() or lt_dir.is_symlink():
         return None
     target_stem = raw[:-3] if raw.lower().endswith(".md") else raw
@@ -547,7 +553,7 @@ _SECTION_ROOT_TO_PAGE = {
 
 
 def _find_section_root_target(config: AppConfig, note_type: str, section_key: Any) -> str | None:
-    """fact 未给 merge_into 时，按 ``section_key`` 首段（如 工具.模型接入）路由到大类页。"""
+    """fact 未给 merge_into 时，按 ``section_key`` 首段（如 工具.模型接入）在 20_LongTerm/Facts 下路由到大类页。"""
     if str(note_type or "").strip().lower() != "fact":
         return None
     raw = str(section_key or "").strip()
@@ -557,7 +563,7 @@ def _find_section_root_target(config: AppConfig, note_type: str, section_key: An
     page = _SECTION_ROOT_TO_PAGE.get(root)
     if not page:
         return None
-    return _find_merge_target_path(config, page)
+    return _find_merge_target_path(config, page, sub_dir="20_LongTerm/Facts")
 
 
 def _find_exact_title_target_path(config: AppConfig, note_type: str, title: str) -> str | None:
@@ -868,8 +874,9 @@ def _upsert_managed_section(
     *,
     section_key: str | None = None,
     today_str: str = "",
+    record_deprecated: bool = True,
 ) -> list[_ManagedSection]:
-    """按三层规则匹配小节并就地替换；旧正文与新正文不同时追加「> 已废止」行（最多保留 2 条）。"""
+    """按三层规则匹配小节并就地替换；默认在旧正文变化时追加「> 已废止」行（STATE 槽位不追加）。"""
     clean_heading = heading.strip()
     clean_body = body.strip()
     clean_key = _normalize_section_key(section_key)
@@ -882,18 +889,21 @@ def _upsert_managed_section(
         return updated
 
     old_sec = sections[match_idx]
-    old_active, deprecated_lines = _split_section_body_and_deprecated(old_sec.body)
-    norm_old = " ".join(old_active.split())
-    norm_new = " ".join(clean_body.split())
-    if norm_old and norm_old != norm_new:
-        snippet = norm_old[:MAX_DEPRECATED_SNIPPET_CHARS]
-        deprecated_lines.append(f"{_DEPRECATED_LINE_PREFIX}{eff_today}）：{snippet}")
-    deprecated_lines = deprecated_lines[-MAX_DEPRECATED_LINES:]
-
-    if deprecated_lines:
-        merged_body = f"{clean_body}\n\n" + "\n".join(deprecated_lines)
-    else:
+    if not record_deprecated:
         merged_body = clean_body
+    else:
+        old_active, deprecated_lines = _split_section_body_and_deprecated(old_sec.body)
+        norm_old = " ".join(old_active.split())
+        norm_new = " ".join(clean_body.split())
+        if norm_old and norm_old != norm_new:
+            snippet = norm_old[:MAX_DEPRECATED_SNIPPET_CHARS]
+            deprecated_lines.append(f"{_DEPRECATED_LINE_PREFIX}{eff_today}）：{snippet}")
+        deprecated_lines = deprecated_lines[-MAX_DEPRECATED_LINES:]
+
+        if deprecated_lines:
+            merged_body = f"{clean_body}\n\n" + "\n".join(deprecated_lines)
+        else:
+            merged_body = clean_body
 
     resolved_key = clean_key if clean_key else old_sec.section_key
     updated[match_idx] = _ManagedSection(
@@ -1086,6 +1096,7 @@ def _format_longterm_note_content(
     as_section: bool = False,
     section_key: str | None = None,
     summary: str | None = None,
+    record_deprecated: bool | None = None,
 ) -> str:
     """生成或更新长期笔记：新建写正文+关联，已有文件在受管块内追加/替换 ### 小节并合并 frontmatter。"""
     excl = set(exclude_link_names or ())
@@ -1166,12 +1177,18 @@ def _format_longterm_note_content(
 
     existing_managed = _extract_managed_block(body)
     preamble, sections, existing_links = _parse_managed_sections(existing_managed)
+    eff_record_deprecated = (
+        record_deprecated
+        if record_deprecated is not None
+        else (str(note_type or "").strip().lower() != "state")
+    )
     sections = _upsert_managed_section(
         sections,
         title,
         content,
         section_key=clean_section_key,
         today_str=today_str,
+        record_deprecated=eff_record_deprecated,
     )
     link_lines = _merge_link_lines(existing_links, links_in, exclude_names=excl)
     source_lines = _format_source_lines(session_sources)
@@ -1214,11 +1231,18 @@ def _regenerate_project_overview(config: AppConfig) -> Path | None:
         managed = _extract_managed_block(text)
         if not managed:
             continue
-        # 只取一句话概要：跳过 evidence_level 行与标题行，取第一段实质内容的首句。
+        # 只取一句话概要：跳过 evidence_level 行、标题行、HTML 注释行与已废止行，取第一段实质内容的首句。
         summary = ""
         for raw_line in managed.splitlines():
             line = raw_line.strip()
-            if not line or line.startswith("#") or line.startswith("evidence_level:"):
+            if (
+                not line
+                or line.startswith("#")
+                or line.startswith("evidence_level:")
+                or line.startswith("<!--")
+                or line.startswith(_DEPRECATED_LINE_PREFIX)
+                or line.startswith("> 已废止")
+            ):
                 continue
             if line.startswith("##") or line.startswith("- "):
                 line = line.lstrip("- ").strip()
@@ -1259,6 +1283,26 @@ def _regenerate_project_overview(config: AppConfig) -> Path | None:
     )
     atomic_write_text(overview_path, merged)
     return overview_path
+
+
+def _resolve_diary_author(
+    job: ClaimedJob,
+    matched_events: list[StoredEvent],
+) -> str:
+    """推断日记署名：job.client 非空时直接规范化；夜间任务 job.client 为空时按事件出现最多的真实客户端归类。"""
+    if str(job.client or "").strip():
+        return normalize_diary_author(str(job.client))
+    if not matched_events:
+        return normalize_diary_author("")
+    counts: dict[str, int] = {}
+    order: list[str] = []
+    for ev in matched_events:
+        author = normalize_diary_author(str(getattr(ev, "client", "") or ""))
+        if author not in counts:
+            counts[author] = 0
+            order.append(author)
+        counts[author] += 1
+    return max(order, key=lambda name: counts[name])
 
 
 def _resolve_box_date(op: dict[str, Any], clock: Any) -> str:
@@ -2003,6 +2047,7 @@ def validate_and_apply_batch(
                             op_records.append({"op_id": op_id, "op_type": op_type, "status": "skipped_dedupe"})
                             continue
                         eff_dt = _allocate_unique_diary_dt(op["_resolved_dt"], diary_used_times[rel])
+                        eff_author = _resolve_diary_author(job, op.get("_matched_events") or [])
                         if _replace_diary_auto_entry(
                             diary_target,
                             prev_content,
@@ -2010,7 +2055,7 @@ def validate_and_apply_batch(
                             now_dt=eff_dt,
                             old_kind=prev_kind,
                             new_kind=op_kind,
-                            author=job.client or "",
+                            author=eff_author,
                         ):
                             store.set_adapter_cursor(
                                 "diary_journal",
@@ -2072,11 +2117,12 @@ def validate_and_apply_batch(
                         continue
 
                     eff_dt = _allocate_unique_diary_dt(op["_resolved_dt"], diary_used_times[rel])
+                    eff_author = _resolve_diary_author(job, op.get("_matched_events") or [])
                     diary_res = append_diary(
                         config,
                         ledger=op["ledger"],
                         content=op["content"],
-                        author=normalize_diary_author(job.client or ""),
+                        author=eff_author,
                         kind=op_kind,
                         can_casual=False,
                         now=eff_dt,
@@ -2221,6 +2267,10 @@ def validate_and_apply_batch(
                             )
                         touched_project = True
                     else:
+                        is_state_target = (
+                            note_type == "state"
+                            or rel.replace("\\", "/") == "20_LongTerm/Entities/STATE.md"
+                        )
                         rendered = _format_longterm_note_content(
                             existing_text=existing,
                             note_type=note_type,
@@ -2239,6 +2289,7 @@ def validate_and_apply_batch(
                             session_sources=session_sources,
                             section_key=op.get("section_key"),
                             summary=op.get("summary"),
+                            record_deprecated=not is_state_target,
                         )
 
                     if existing is not None and existing == rendered:
@@ -2277,6 +2328,17 @@ def validate_and_apply_batch(
                     target = op["_resolved_target"]
                     existing = target.read_text(encoding="utf-8") if target.exists() else None
                     title = str(op.get("title") or op.get("_project_raw") or op["project"])
+                    session_sources = _extract_session_sources(op["source_refs"])
+                    if not session_sources:
+                        seen_sids: set[str] = set()
+                        for _ev in op.get("_matched_events") or []:
+                            _sid = str(getattr(_ev, "session_id", "") or "").strip()
+                            if not _sid or _sid in seen_sids:
+                                continue
+                            seen_sids.add(_sid)
+                            session_sources.append(
+                                (display_client_id(str(getattr(_ev, "client", ""))) or "hermes", _sid)
+                            )
                     candidate_links, exclude_names = _collect_candidate_links(
                         config,
                         op_links=list(op.get("links") or []),
@@ -2289,7 +2351,13 @@ def validate_and_apply_batch(
                     existing_managed = _extract_managed_block(existing) if existing is not None else None
                     _, existing_sections, existing_links = _parse_managed_sections(existing_managed)
                     link_lines = _merge_link_lines(existing_links, candidate_links, exclude_names=exclude_names)
-                    managed_body = _render_managed_sections(op["managed_content"], existing_sections, link_lines)
+                    source_lines = _format_source_lines(session_sources)
+                    managed_body = _render_managed_sections(
+                        op["managed_content"],
+                        existing_sections,
+                        link_lines,
+                        source_lines,
+                    )
 
                     explicit_summary = op.get("summary")
                     derived_summary = _derive_note_summary(op["managed_content"])
@@ -2299,8 +2367,13 @@ def validate_and_apply_batch(
                             "title": title,
                             "summary": explicit_summary or derived_summary,
                             "proactive_owned": True,
+                            "created": today_str,
+                            "updated": today_str,
                             "status": "active",
                         }
+                        proj_refs = _merge_str_list_ordered([], op["source_refs"], limit=MAX_SOURCE_REFS)
+                        if proj_refs:
+                            fm_new["source_refs"] = proj_refs
                         default_header = f"{_dump_frontmatter(fm_new)}\n# {title}\n\n"
                         merged = _merge_managed_block(
                             None,
@@ -2309,34 +2382,32 @@ def validate_and_apply_batch(
                         )
                     else:
                         fm_cur, body_cur = _parse_frontmatter_and_body(existing)
-                        fm_changed = False
+                        if not fm_cur.get("type"):
+                            fm_cur["type"] = "project"
+                        if not fm_cur.get("title"):
+                            fm_cur["title"] = title
                         if explicit_summary and str(fm_cur.get("summary") or "").strip() != explicit_summary:
                             fm_cur["summary"] = explicit_summary
-                            fm_changed = True
                         elif not str(fm_cur.get("summary") or "").strip() and derived_summary:
                             fm_cur["summary"] = derived_summary
-                            fm_changed = True
-                        if fm_changed:
-                            if not fm_cur.get("type"):
-                                fm_cur["type"] = "project"
-                            if not fm_cur.get("title"):
-                                fm_cur["title"] = title
-                            merged_body = _merge_managed_block(
-                                body_cur.lstrip("\r\n"),
-                                default_header=f"# {fm_cur.get('title') or title}\n\n",
-                                managed_body=managed_body,
-                            )
-                            merged = f"{_dump_frontmatter(fm_cur)}\n{merged_body}"
-                        else:
-                            default_header = (
-                                f"---\ntype: project\ntitle: {json.dumps(title, ensure_ascii=False)}\n"
-                                f"proactive_owned: true\nstatus: active\n---\n\n# {title}\n\n"
-                            )
-                            merged = _merge_managed_block(
-                                existing,
-                                default_header=default_header,
-                                managed_body=managed_body,
-                            )
+                        if not fm_cur.get("created"):
+                            fm_cur["created"] = today_str
+                        fm_cur["updated"] = today_str
+                        if not fm_cur.get("status"):
+                            fm_cur["status"] = "active"
+                        merged_refs = _merge_str_list_ordered(
+                            fm_cur.get("source_refs"),
+                            op["source_refs"],
+                            limit=MAX_SOURCE_REFS,
+                        )
+                        if merged_refs:
+                            fm_cur["source_refs"] = merged_refs
+                        merged_body = _merge_managed_block(
+                            body_cur.lstrip("\r\n"),
+                            default_header=f"# {fm_cur.get('title') or title}\n\n",
+                            managed_body=managed_body,
+                        )
+                        merged = f"{_dump_frontmatter(fm_cur)}\n{merged_body}"
                     if existing is not None and existing == merged:
                         skipped_dedupe += 1
                         op_records.append({"op_id": op_id, "op_type": op_type, "status": "skipped_no_change"})

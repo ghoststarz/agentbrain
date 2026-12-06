@@ -15,9 +15,10 @@ from typing import Any
 
 _logger = logging.getLogger(__name__)
 
-from agentbrain.atomic import atomic_write_json
+from agentbrain.atomic import _replace_with_retry, _unlink_with_retry, atomic_write_json
 from agentbrain.config import AppConfig
-from agentbrain.parse import parse_note
+from agentbrain.diary import iter_diary_files, parse_diary_file_entries
+from agentbrain.parse import parse_note, sanitize_for_index
 from agentbrain.segment import segment_for_index
 
 SCHEMA_SQL = """
@@ -122,6 +123,27 @@ CREATE INDEX IF NOT EXISTS idx_chunks_note_id ON chunks(note_id);
 CREATE INDEX IF NOT EXISTS idx_sections_path ON sections(note_path);
 CREATE INDEX IF NOT EXISTS idx_links_src_id ON links(src_id);
 CREATE INDEX IF NOT EXISTS idx_links_dst_id ON links(dst_id);
+
+CREATE TABLE IF NOT EXISTS diary_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rel_path TEXT NOT NULL,
+    ledger TEXT NOT NULL,
+    entry_date TEXT NOT NULL,
+    time_hm TEXT NOT NULL,
+    author TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'daily',
+    content TEXT NOT NULL,
+    text_hash TEXT NOT NULL,
+    mtime REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_diary_entries_rel_path ON diary_entries(rel_path);
+CREATE INDEX IF NOT EXISTS idx_diary_entries_date_ledger ON diary_entries(entry_date, ledger);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS diary_fts USING fts5(
+    entry_id UNINDEXED,
+    segmented_text
+);
 """
 
 
@@ -141,21 +163,19 @@ class ReindexStats:
 
 
 @contextlib.contextmanager
-def connect_db(db_path: Path) -> Iterator[sqlite3.Connection]:
-    """打开 SQLite 连接（WAL + 外键 + 忙等 + 提前 checkpoint），退出时显式关闭。
+def connect_db(db_path: Path, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+    """打开 SQLite 连接（外键 + 忙等 + 提前 checkpoint），退出时显式关闭。
 
-    两个坑（审计实测）：
-    1. `sqlite3.Connection.__exit__` 只做 commit/rollback，**不 close**。常驻 HTTP server
-       里靠引用计数回收连接会攒下隐性长连接，阻塞 WAL 的 TRUNCATE checkpoint。
-    2. 原实现没有 `busy_timeout`，同步脚本的 reindex 与 broker 写入撞锁时直接报错，
-       被上层吞成 WARN，vault 与索引库静默漂移。`wal_autocheckpoint=200`（约 800KB）
-       让 WAL 不再长到主库体积的 2 倍以上。
+    - `PRAGMA journal_mode=WAL;` 仅在 `init_db` 中执行一次，避免每次连接都拿写锁校验 WAL；
+    - 写路径可传 `immediate=True`（`isolation_level="IMMEDIATE"`），首次 DML 自动以
+      `BEGIN IMMEDIATE` 拿写锁，消除多连接读升级写时的 `SQLITE_BUSY` 死锁；
+    - `sqlite3.Connection.__exit__` 不自动 close，这里在 `finally` 显式关闭，避免阻塞 checkpoint。
     """
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
+    iso = "IMMEDIATE" if immediate else ""
+    conn = sqlite3.connect(str(db_path), isolation_level=iso)
     conn.row_factory = sqlite3.Row
     try:
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA wal_autocheckpoint=200;")
@@ -216,14 +236,48 @@ def _ensure_chunks_columns(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sections_path ON sections(note_path)")
 
 
+def _ensure_diary_tables(conn: sqlite3.Connection) -> None:
+    """兼容旧库：原位补齐物理隔离的情景记忆表 `diary_entries` 与 `diary_fts`。"""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS diary_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            rel_path TEXT NOT NULL,
+            ledger TEXT NOT NULL,
+            entry_date TEXT NOT NULL,
+            time_hm TEXT NOT NULL,
+            author TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'daily',
+            content TEXT NOT NULL,
+            text_hash TEXT NOT NULL,
+            mtime REAL NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_diary_entries_rel_path ON diary_entries(rel_path)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_diary_entries_date_ledger ON diary_entries(entry_date, ledger)"
+    )
+    conn.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS diary_fts USING fts5(
+            entry_id UNINDEXED,
+            segmented_text
+        )
+        """
+    )
+
+
 def init_db(config: AppConfig) -> Path:
-    """初始化运行时目录与数据库表结构。"""
+    """初始化运行时目录与数据库表结构（仅此处执行一次 WAL 切换）。"""
     config.broker.ensure_runtime_dirs()
     db_path = config.broker.db_path
     with connect_db(db_path) as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
         conn.executescript(SCHEMA_SQL)
         _ensure_notes_columns(conn)
         _ensure_chunks_columns(conn)
+        _ensure_diary_tables(conn)
         now = dt.datetime.now(dt.timezone.utc).isoformat()
         conn.execute(
             """
@@ -244,22 +298,26 @@ def init_db(config: AppConfig) -> Path:
 NEVER_INDEX_DIRS = ("30_Diary", "40_Sessions", "50_Inbox/new", "90_Archive")
 # 单文件级排除：BOX.md 是与他交换东西的盒子，含「保险柜」私密段，整篇不进索引、不进检索。
 NEVER_INDEX_FILES = ("20_LongTerm/Entities/BOX.md",)
+_NEVER_INDEX_DIRS_LOWER = tuple(d.lower() for d in NEVER_INDEX_DIRS)
+_NEVER_INDEX_FILES_LOWER = frozenset(f.lower() for f in NEVER_INDEX_FILES)
 
 
 def _iter_profile_markdowns(profile_dir: Path) -> list[Path]:
-    """扫描 profile 目录下的所有 Markdown 笔记（跳过隐藏/状态目录与禁索引目录）。"""
-    if not profile_dir.exists():
+    """扫描 profile 目录下的所有 Markdown 笔记（跳过隐藏/状态目录、符号链接与禁索引目录，Windows 大小写无关）。"""
+    if not profile_dir.exists() or profile_dir.is_symlink():
         return []
     files: list[Path] = []
     for p in sorted(profile_dir.rglob("*.md")):
+        if p.is_symlink():
+            continue
         rel_parts = p.relative_to(profile_dir).parts
         # 跳过 .state 等以点号开头的内部目录
         if any(part.startswith(".") for part in rel_parts):
             continue
-        rel = "/".join(rel_parts)
-        if any(rel == d or rel.startswith(d + "/") for d in NEVER_INDEX_DIRS):
+        rel_lower = "/".join(rel_parts).lower()
+        if any(rel_lower == d or rel_lower.startswith(d + "/") for d in _NEVER_INDEX_DIRS_LOWER):
             continue
-        if rel in NEVER_INDEX_FILES:
+        if rel_lower in _NEVER_INDEX_FILES_LOWER:
             continue
         files.append(p)
     return files
@@ -318,8 +376,8 @@ def _resolve_link_targets(conn: sqlite3.Connection) -> None:
         dst_title = str(lrow["dst_title"]).strip().lower()
         dst_id = title_to_id.get(dst_title)
         conn.execute(
-            "UPDATE links SET dst_id = ? WHERE id = ?",
-            (dst_id, int(lrow["id"])),
+            "UPDATE links SET dst_id = ? WHERE id = ? AND dst_id IS NOT ?",
+            (dst_id, int(lrow["id"]), dst_id),
         )
 
 
@@ -365,6 +423,153 @@ def _converge_fact_keys(conn: sqlite3.Connection) -> int:
     return converged
 
 
+def reindex_diary_file(
+    conn: sqlite3.Connection,
+    config: AppConfig,
+    file_path: Path,
+    ledger: str,
+) -> int:
+    """将单篇日记文件增量同步到物理隔离表 `diary_entries` 与 `diary_fts`（绝不碰 notes/chunks/rev）。"""
+    _ensure_diary_tables(conn)
+    profile_dir = config.profile_dir
+    try:
+        rel_path = file_path.relative_to(profile_dir).as_posix()
+    except ValueError:
+        rel_path = file_path.as_posix()
+
+    old_ids = [
+        int(r["id"])
+        for r in conn.execute(
+            "SELECT id FROM diary_entries WHERE rel_path = ?",
+            (rel_path,),
+        ).fetchall()
+    ]
+    if old_ids:
+        placeholders = ",".join("?" for _ in old_ids)
+        conn.execute(f"DELETE FROM diary_fts WHERE entry_id IN ({placeholders})", old_ids)
+        conn.execute("DELETE FROM diary_entries WHERE rel_path = ?", (rel_path,))
+
+    if not file_path.exists() or not file_path.is_file() or file_path.is_symlink():
+        return 0
+
+    try:
+        mtime = float(file_path.stat().st_mtime)
+    except OSError:
+        return 0
+
+    clean_ledger = str(ledger or "").strip().lower() or "public"
+    entries = parse_diary_file_entries(file_path, clean_ledger)
+    written = 0
+    for entry in entries:
+        cur = conn.execute(
+            """
+            INSERT INTO diary_entries (
+                rel_path, ledger, entry_date, time_hm, author, kind, content, text_hash, mtime
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rel_path,
+                clean_ledger,
+                entry["entry_date"],
+                entry["time_hm"],
+                entry["author"],
+                entry["kind"],
+                entry["content"],
+                entry["text_hash"],
+                mtime,
+            ),
+        )
+        entry_id = int(cur.lastrowid)
+        seg_text = segment_for_index(entry["content"])
+        conn.execute(
+            "INSERT INTO diary_fts (entry_id, segmented_text) VALUES (?, ?)",
+            (entry_id, seg_text),
+        )
+        written += 1
+    return written
+
+
+def sync_diary_index(conn: sqlite3.Connection, config: AppConfig) -> dict[str, int]:
+    """按 mtime 增量同步 `30_Diary/` 到独立情景表（绝不写 notes/chunks/links，绝不改 rev）。"""
+    _ensure_diary_tables(conn)
+    profile_dir = config.profile_dir
+    existing_rows = conn.execute(
+        "SELECT rel_path, MAX(mtime) AS max_mtime FROM diary_entries GROUP BY rel_path"
+    ).fetchall()
+    existing_mtimes: dict[str, float] = {
+        str(r["rel_path"]): float(r["max_mtime"]) for r in existing_rows
+    }
+
+    seen_paths: set[str] = set()
+    updated_files = 0
+    skipped_files = 0
+    deleted_files = 0
+    written_entries = 0
+
+    for ledger in ("public", "private"):
+        for file_path in iter_diary_files(config, ledger):
+            if file_path.is_symlink():
+                continue
+            rel_path = file_path.relative_to(profile_dir).as_posix()
+            seen_paths.add(rel_path)
+            try:
+                mtime = float(file_path.stat().st_mtime)
+            except OSError:
+                continue
+            prev_mtime = existing_mtimes.get(rel_path)
+            if prev_mtime is not None and abs(prev_mtime - mtime) < 1e-6:
+                skipped_files += 1
+                continue
+            written_entries += reindex_diary_file(conn, config, file_path, ledger)
+            updated_files += 1
+
+    for old_rel in existing_mtimes:
+        if old_rel not in seen_paths:
+            old_ids = [
+                int(r["id"])
+                for r in conn.execute(
+                    "SELECT id FROM diary_entries WHERE rel_path = ?",
+                    (old_rel,),
+                ).fetchall()
+            ]
+            if old_ids:
+                placeholders = ",".join("?" for _ in old_ids)
+                conn.execute(f"DELETE FROM diary_fts WHERE entry_id IN ({placeholders})", old_ids)
+            conn.execute("DELETE FROM diary_entries WHERE rel_path = ?", (old_rel,))
+            deleted_files += 1
+
+    return {
+        "updated_files": updated_files,
+        "skipped_files": skipped_files,
+        "deleted_files": deleted_files,
+        "written_entries": written_entries,
+    }
+
+
+def reindex_diary_only(
+    config: AppConfig,
+    file_path: Path | str | None = None,
+) -> dict[str, int]:
+    """独立增量更新日记情景索引（供 `diary_append` 调用，不扫描主库、不递增 rev）。"""
+    db_path = init_db(config)
+    with connect_db(db_path, immediate=True) as conn:
+        if file_path is None:
+            stats = sync_diary_index(conn, config)
+            conn.commit()
+            return stats
+        target = Path(file_path)
+        norm = target.as_posix().lower()
+        ledger = "private" if "/private/" in norm else "public"
+        written = reindex_diary_file(conn, config, target, ledger)
+        conn.commit()
+        return {
+            "updated_files": 1 if target.exists() else 0,
+            "skipped_files": 0,
+            "deleted_files": 0 if target.exists() else 1,
+            "written_entries": written,
+        }
+
+
 def reindex(config: AppConfig) -> ReindexStats:
     """对当前 profile 执行增量索引，清理已删除笔记并执行事实键收敛。"""
     db_path = init_db(config)
@@ -376,9 +581,10 @@ def reindex(config: AppConfig) -> ReindexStats:
     skipped = 0
     deleted = 0
 
-    with connect_db(db_path) as conn:
+    with connect_db(db_path, immediate=True) as conn:
         _ensure_notes_columns(conn)
         _ensure_chunks_columns(conn)
+        _ensure_diary_tables(conn)
         reindex_now_us = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1_000_000)
         existing_rows = conn.execute("SELECT id, path, mtime, hash FROM notes").fetchall()
         existing_by_path: dict[str, sqlite3.Row] = {str(r["path"]): r for r in existing_rows}
@@ -505,7 +711,7 @@ def reindex(config: AppConfig) -> ReindexStats:
                 updated += 1
 
             for idx, chunk_text in enumerate(parsed.chunks):
-                seg = segment_for_index(chunk_text)
+                seg = segment_for_index(sanitize_for_index(chunk_text))
                 sec_key, sec_heading = (
                     parsed.chunk_sections[idx]
                     if idx < len(parsed.chunk_sections)
@@ -576,6 +782,7 @@ def reindex(config: AppConfig) -> ReindexStats:
             # 也不写 rev 表。这两个函数会全表 UPDATE links（实测 264 行）并提交事务，
             # 而 memory-sync.ps1 每 10 分钟无条件跑一次 reindex（本机实测还会触发两次），
             # 10 小时空跑就能把 WAL 顶到主库体积的 2.3 倍。
+            sync_diary_index(conn, config)
             converged = 0
             conn.commit()
             total_notes = int(conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0])
@@ -585,6 +792,7 @@ def reindex(config: AppConfig) -> ReindexStats:
         else:
             _resolve_link_targets(conn)
             converged = _converge_fact_keys(conn)
+            sync_diary_index(conn, config)
 
             new_rev = current_rev + 1 if (added or updated or deleted or current_rev == 0) else current_rev
             conn.execute(
@@ -639,7 +847,7 @@ def touch_notes_access(
         else int(dt.datetime.now(dt.timezone.utc).timestamp() * 1_000_000)
     )
     try:
-        with connect_db(db_path) as conn:
+        with connect_db(db_path, immediate=True) as conn:
             _ensure_notes_columns(conn)
             conn.executemany(
                 "UPDATE notes SET last_access_us = MAX(COALESCE(last_access_us, 0), ?) WHERE path = ?",
@@ -681,7 +889,7 @@ def touch_sections_access(
         else int(dt.datetime.now(dt.timezone.utc).timestamp() * 1_000_000)
     )
     try:
-        with connect_db(db_path) as conn:
+        with connect_db(db_path, immediate=True) as conn:
             _ensure_chunks_columns(conn)
             if as_update:
                 conn.executemany(
@@ -711,6 +919,75 @@ def section_snapshot(text: str, title: str = "") -> dict[str, tuple[str, str]]:
     return {s.key: (s.heading, " ".join(s.text.split())) for s in secs}
 
 
+def check_db_integrity(db_path: Path) -> bool:
+    """执行 PRAGMA quick_check 检查 SQLite 索引库完整性；正常返回 True，缺失/损坏/异常返回 False。"""
+    p = Path(db_path)
+    if not p.exists() or not p.is_file():
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(p))
+        rows = conn.execute("PRAGMA quick_check").fetchall()
+        return len(rows) == 1 and str(rows[0][0]).strip().lower() == "ok"
+    except (sqlite3.DatabaseError, sqlite3.OperationalError, OSError):
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def ensure_healthy_index(config: AppConfig) -> dict[str, Any]:
+    """启动自愈检查：若索引库存在但损坏，备份为 .corrupt.<timestamp> 并从 Vault 无损重建。"""
+    db_path = config.broker.db_path
+    if not db_path.exists():
+        return {
+            "checked": False,
+            "healthy": True,
+            "rebuilt": False,
+            "backup_path": None,
+        }
+    if check_db_integrity(db_path):
+        return {
+            "checked": True,
+            "healthy": True,
+            "rebuilt": False,
+            "backup_path": None,
+        }
+
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
+    backup_path = db_path.with_name(f"{db_path.name}.corrupt.{ts}")
+    seq = 1
+    while backup_path.exists():
+        backup_path = db_path.with_name(f"{db_path.name}.corrupt.{ts}-{seq}")
+        seq += 1
+
+    _replace_with_retry(db_path, backup_path)
+    for suffix in ("-wal", "-shm"):
+        sidecar = db_path.with_name(f"{db_path.name}{suffix}")
+        if sidecar.exists():
+            try:
+                _unlink_with_retry(sidecar)
+            except OSError:
+                pass
+
+    stats = reindex(config)
+    _logger.warning(
+        "Corrupt index DB backed up to %s and rebuilt (%d notes)",
+        backup_path,
+        stats.total_notes,
+    )
+    return {
+        "checked": True,
+        "healthy": False,
+        "rebuilt": True,
+        "backup_path": str(backup_path),
+        "total_notes": stats.total_notes,
+    }
+
+
 def delete_notes_from_index(config: AppConfig, rel_paths: Iterable[str]) -> int:
     """从索引库删除指定路径的 notes / chunks / links / sections 行。"""
     clean_paths = sorted({str(p).replace("\\", "/").strip() for p in rel_paths if str(p).strip()})
@@ -720,7 +997,7 @@ def delete_notes_from_index(config: AppConfig, rel_paths: Iterable[str]) -> int:
     if not db_path.exists():
         return 0
     removed = 0
-    with connect_db(db_path) as conn:
+    with connect_db(db_path, immediate=True) as conn:
         _ensure_chunks_columns(conn)
         for rel in clean_paths:
             conn.execute("DELETE FROM sections WHERE note_path = ?", (rel,))

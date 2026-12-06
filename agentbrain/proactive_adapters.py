@@ -122,6 +122,82 @@ def _parse_utc_iso(raw: Any) -> dt.datetime | None:
     return parsed.astimezone(dt.timezone.utc)
 
 
+_SUBAGENT_PROMPT_MARKERS: tuple[str, ...] = (
+    "you are running as a subagent",
+    "你是 agentbrain 系统的",
+    "你是agentbrain系统的",
+    "你负责实施",
+    "proactive_stage2_internal",
+    "<untrusted_evidence>",
+)
+
+
+def _has_subagent_metadata(obj: dict[str, Any]) -> bool:
+    if obj.get("is_subagent") is True or obj.get("subagent") is True:
+        return True
+    for key in ("parent_conversation_id", "parent_id", "parent_conv_id", "subagent_role"):
+        if str(obj.get(key) or "").strip():
+            return True
+    for key in ("conversation_type", "agent_role", "agent_type"):
+        if str(obj.get(key) or "").strip().lower() in ("subagent", "worker"):
+            return True
+    meta = obj.get("meta")
+    if isinstance(meta, dict) and _has_subagent_metadata(meta):
+        return True
+    return False
+
+
+def _is_subagent_transcript(jsonl_path: Path) -> bool:
+    """识别 Antigravity IDE 的 subagent 对话 transcript，避免内部委派对话混入真人记忆流。"""
+    try:
+        conv_dir = jsonl_path.parent.parent.parent
+        for meta_candidate in (jsonl_path.parent / "metadata.json", conv_dir / "metadata.json"):
+            if meta_candidate.is_file():
+                try:
+                    meta_obj = json.loads(meta_candidate.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(meta_obj, dict) and _has_subagent_metadata(meta_obj):
+                        return True
+                except (OSError, json.JSONDecodeError):
+                    pass
+    except Exception:
+        pass
+
+    try:
+        with jsonl_path.open("rb") as fh:
+            checked = 0
+            first_input_seen = False
+            while checked < 8:
+                raw_line = fh.readline()
+                if not raw_line:
+                    break
+                if not raw_line.endswith(b"\n"):
+                    break
+                try:
+                    obj = json.loads(raw_line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                checked += 1
+                if _has_subagent_metadata(obj):
+                    return True
+                source = str(obj.get("source") or "").strip().upper()
+                ev_type = str(obj.get("type") or "").strip().upper()
+                content = str(obj.get("content") or "")
+                content_low = content.lower()
+                if any(marker in content_low for marker in _SUBAGENT_PROMPT_MARKERS):
+                    return True
+                if "<system_message>" in content_low and "sender=" in content_low:
+                    return True
+                if not first_input_seen and (ev_type == "USER_INPUT" or source in ("SYSTEM", "USER_EXPLICIT")):
+                    first_input_seen = True
+                    if source == "SYSTEM":
+                        return True
+    except OSError:
+        return False
+    return False
+
+
 def _is_internal_review_noise(text: str, meta: dict[str, Any] | None = None) -> bool:
     if meta and meta.get("proactive_review_internal") is True:
         return True
@@ -150,6 +226,8 @@ def _scan_single_transcript(
     root_tag: str = "",
 ) -> tuple[int, int, int]:
     """增量扫描单个 transcript.jsonl，支持源级首次基线、部分行、同大小替换/截断与未完成轮次保留。"""
+    if _is_subagent_transcript(jsonl_path):
+        return 0, 0, 0
     source_key = str(jsonl_path.resolve())
     cursor = store.get_adapter_cursor("agy_ide", source_key)
     file_size = jsonl_path.stat().st_size
@@ -427,6 +505,8 @@ def scan_agy_ide_roots(
                     "conv_id": conv_dir.name,
                     "reason": "source_unavailable_no_jsonl",
                 })
+                continue
+            if _is_subagent_transcript(jsonl_path):
                 continue
             transcripts_scanned += 1
             ing, trn, dup = _scan_single_transcript(

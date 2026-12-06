@@ -91,6 +91,11 @@ class RetrievalConfig:
     half_life_days: float = 30.0
     superseded_penalty: float = 0.3
     min_evidence: float = 0.30
+    diary_inject_chars: int = 600
+    diary_half_life_days: float = 60.0
+    diary_min_score: float = 0.48
+    focus_work_keywords: tuple[str, ...] = ()
+    focus_personal_cues: tuple[str, ...] = ()
 
 
 class ProactiveConfigError(ValueError):
@@ -356,6 +361,13 @@ def load_memory_config(
             raw = _deep_merge_dicts(raw, override_loaded)
 
     ret_raw = raw.get("retrieval") or {}
+    diary_raw = raw.get("diary") or {}
+
+    def _as_str_tuple(val: Any) -> tuple[str, ...]:
+        if isinstance(val, (list, tuple)):
+            return tuple(str(x).strip() for x in val if str(x).strip())
+        return ()
+
     retrieval = RetrievalConfig(
         seed_k=int(ret_raw.get("seed_k", 5)),
         hops=int(ret_raw.get("hops", 1)),
@@ -364,10 +376,24 @@ def load_memory_config(
         half_life_days=float(ret_raw.get("half_life_days", 30)),
         superseded_penalty=float(ret_raw.get("superseded_penalty", 0.3)),
         min_evidence=float(ret_raw.get("min_evidence", 0.30)),
+        diary_inject_chars=int(
+            ret_raw.get("diary_inject_chars", diary_raw.get("inject_chars", 600))
+        ),
+        diary_half_life_days=float(
+            ret_raw.get("diary_half_life_days", diary_raw.get("half_life_days", 60.0))
+        ),
+        diary_min_score=float(
+            ret_raw.get("diary_min_score", diary_raw.get("min_score", 0.25))
+        ),
+        focus_work_keywords=_as_str_tuple(
+            ret_raw.get("focus_work_keywords", diary_raw.get("focus_work_keywords"))
+        ),
+        focus_personal_cues=_as_str_tuple(
+            ret_raw.get("focus_personal_cues", diary_raw.get("focus_personal_cues"))
+        ),
     )
     identity_raw = raw.get("identity") or {}
     working_raw = raw.get("working") or {}
-    diary_raw = raw.get("diary") or {}
     diary_layout = str(diary_raw.get("layout") or "flat").strip().lower()
     if diary_layout not in ("flat", "year_month"):
         raise ProactiveConfigError(

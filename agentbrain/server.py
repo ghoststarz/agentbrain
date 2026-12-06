@@ -4,29 +4,88 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import inspect
 import json
 import logging
+import os
 import re
 import threading
+import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlparse
+from typing import Any, Iterator
+from urllib.parse import parse_qs, urlparse
 
 from agentbrain.acl import AuthError, AuthIdentity, authenticate_bearer, display_client_id
-from agentbrain.atomic import atomic_write_text
+from agentbrain.atomic import atomic_write_text, file_lock
+from agentbrain.box import box_path, strip_box_vault_section, unread_items
 from agentbrain.config import AppConfig
 from agentbrain.conflicts import ack_notices, list_pending_notices
 from agentbrain.diary import DiaryGateError, append_diary, read_diary, today_diary_status
 from agentbrain.handoff import read_handoff, upsert_handoff
-from agentbrain.index import connect_db, reindex
-from agentbrain.parse import normalize_trigger_order, parse_note
-from agentbrain.proactive_apply import BatchValidationError
+from agentbrain.index import NEVER_INDEX_FILES, connect_db, ensure_healthy_index, reindex, touch_sections_access
+from agentbrain.links import normalize_note_title, upsert_page_section
+from agentbrain.parse import normalize_section_key, normalize_trigger_order, parse_note, split_frontmatter
+from agentbrain.proactive_apply import (
+    BatchValidationError,
+    _find_merge_target_path,
+    _find_section_root_target,
+)
 from agentbrain.proactive_redaction import redact_secrets
-from agentbrain.render import _extract_section, get_current_revision, render_boot, render_delta
+from agentbrain.render import (
+    _extract_section,
+    _truncate_on_sentence,
+    get_current_revision,
+    render_boot,
+    render_delta,
+)
 from agentbrain.retrieve import filter_hits_for_inject, search_notes
 
+try:
+    from agentbrain.focus_guard import should_recall_diary
+except ImportError:  # pragma: no cover - 优雅兜底
+    should_recall_diary = None  # type: ignore[assignment]
+
+try:
+    from agentbrain.retrieve import search_diary as _retrieve_search_diary
+except ImportError:  # pragma: no cover - 优雅兜底
+    _retrieve_search_diary = None  # type: ignore[assignment]
+
 _logger = logging.getLogger(__name__)
+
+
+def _compute_code_fingerprint() -> str:
+    """对 agentbrain 包内核心 .py 文件的 (文件名, mtime_ns, size) 计算短指纹。"""
+    pkg_dir = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    try:
+        py_files = sorted(pkg_dir.glob("*.py"), key=lambda p: p.name)
+        for p in py_files:
+            try:
+                st = p.stat()
+                h.update(f"{p.name}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return h.hexdigest()[:12]
+
+
+_PROCESS_STARTED_AT: str = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+_CODE_FINGERPRINT: str = _compute_code_fingerprint()
+_SEARCH_NOTES_ACCEPTS_INCLUDE_CONNECTED: bool = (
+    "include_connected" in inspect.signature(search_notes).parameters
+)
+
+_PERSONA_FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---[ \t]*\r?\n?", re.DOTALL)
+_PERSONA_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_PERSONA_DEPRECATED_LINE_RE = re.compile(r"(?m)^\s*>\s*已废止[^\n]*\n?")
+_PERSONA_H1_RE = re.compile(r"(?m)\A\s*#\s+.*?\n+")
+_PERSONA_META_SECTION_RE = re.compile(r"(?ms)^##\s*(?:关联|来源)[^\n]*\n.*?(?=^##\s|\Z)")
+_PERSONA_DIARY_LINE_RE = re.compile(r"^-\s*\[(\d{2}:\d{2}:\d{2})\]\s*(?:\([^)]*\))?\s*(.*)$")
+_PERSONA_DIARY_META_RE = re.compile(r"触发器|（空）|\(空\)|插件|预算|ticker|NO_REPLY")
+_PERSONA_ALLOWED_PARTS = frozenset({"state", "recent_private", "box_inbox", "time_gap"})
 
 _TYPE_DIR_MAP: dict[str, str] = {
     "fact": "20_LongTerm/Facts",
@@ -40,6 +99,22 @@ _SAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 _TITLE_ID_ANCHOR_RE = re.compile(r"[A-Za-z]+[-_]?\d+(?:[-_]\d+)*")
 _NOTE_API_ALLOWED_PREFIXES = ("20_longterm/", "10_working/")
 _NOTE_API_MAX_CONTENT_CHARS = 20000
+_ENTITIES_WHITELIST_LOWER = frozenset({"lily.md", "state.md", "box.md"})
+_BOX_PROTECTED_PATHS_LOWER = frozenset(
+    {"20_longterm/entities/box.md"}
+    | {
+        p.replace("\\", "/").strip().lower()
+        for p in NEVER_INDEX_FILES
+        if Path(p).name.lower() == "box.md"
+    }
+)
+
+
+def _is_box_note_path(rel_path: str) -> bool:
+    norm = str(rel_path or "").replace("\\", "/").strip().lower()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm in _BOX_PROTECTED_PATHS_LOWER
 
 
 def _derive_fallback_summary(body: str, max_chars: int = 100) -> str:
@@ -190,9 +265,23 @@ class BrokerService:
         self.config = config
         self.tokens_path = tokens_path
         self._write_lock = threading.Lock()
+        self._audit_lock = threading.Lock()
         self._cooldown_lock = threading.Lock()
         self._cooldowns: dict[tuple[str, str], dict[str, int]] = {}
         self._default_cooldown_turns: int = 5
+        self._cooldown_max_sessions: int = 256
+        self._soul_drift_cache: tuple[int, int, int, int, bool] | None = None
+        try:
+            ensure_healthy_index(config)
+        except Exception as exc:  # noqa: BLE001 —— fail-open，不阻塞启动
+            _logger.warning("ensure_healthy_index failed (ignored): %s", exc)
+
+    @contextmanager
+    def _cross_process_write_lock(self) -> Iterator[None]:
+        """跨进程写盘锁（与 self._write_lock 配合，防止 HTTP/MCP/Worker 并发写冲突）。"""
+        lock_path = self.config.broker.state_dir / "locks" / f"{self.config.memory.profile}-write.lock"
+        with file_lock(lock_path):
+            yield
 
     def _sync_agy_quiet(self) -> None:
         """写操作改变 revision 后，顺手把 agy 的全局规则文件刷到最新。
@@ -221,11 +310,77 @@ class BrokerService:
         except Exception:  # noqa: BLE001 —— 状态行是锦上添花，坏了就退化
             return {}
 
+    def _config_mtime(self) -> float | None:
+        """返回 broker.yaml / memory.yaml / memory.local.yaml 中存在文件的最新 mtime。"""
+        candidates: list[Path] = [
+            self.config.broker_config_path,
+            self.config.memory_config_path,
+        ]
+        local_override = (
+            self.config.broker.memory_local_path
+            if self.config.broker.memory_local_path is not None
+            else (self.config.broker_config_path.parent / "memory.local.yaml")
+        )
+        candidates.append(local_override)
+        latest: float | None = None
+        for p in candidates:
+            try:
+                if p.exists():
+                    mt = p.stat().st_mtime
+                    if latest is None or mt > latest:
+                        latest = mt
+            except OSError:
+                continue
+        return round(latest, 3) if latest is not None else None
+
+    def _check_soul_drift(self) -> bool:
+        """轻量检测 SOUL.md 是否相对 soul_baseline.json 发生漂移（按 mtime+size 缓存避免重复读盘）。"""
+        soul_path = self.config.broker.soul_path
+        if soul_path is None:
+            return False
+        baseline_path = self.config.broker.state_dir / "soul_baseline.json"
+        try:
+            if not soul_path.exists() or not baseline_path.exists():
+                return False
+            soul_st = soul_path.stat()
+            base_st = baseline_path.stat()
+            cache = self._soul_drift_cache
+            if (
+                cache is not None
+                and cache[0] == soul_st.st_mtime_ns
+                and cache[1] == soul_st.st_size
+                and cache[2] == base_st.st_mtime_ns
+                and cache[3] == base_st.st_size
+            ):
+                return cache[4]
+            baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+            expected = str(baseline.get("sha256") or "").strip() if isinstance(baseline, dict) else ""
+            if not expected:
+                drift = False
+            else:
+                current = hashlib.sha256(soul_path.read_bytes()).hexdigest()
+                drift = current != expected
+            self._soul_drift_cache = (
+                soul_st.st_mtime_ns,
+                soul_st.st_size,
+                base_st.st_mtime_ns,
+                base_st.st_size,
+                drift,
+            )
+            return drift
+        except (OSError, json.JSONDecodeError, ValueError):
+            return False
+
     def healthz(self) -> dict[str, Any]:
         return {
             "ok": True,
             "profile": self.config.memory.profile,
             "revision": get_current_revision(self.config),
+            "pid": os.getpid(),
+            "started_at": _PROCESS_STARTED_AT,
+            "code_fingerprint": _CODE_FINGERPRINT,
+            "config_mtime": self._config_mtime(),
+            "soul_drift": self._check_soul_drift(),
         }
 
     def authenticate(self, auth_header: str | None) -> AuthIdentity:
@@ -252,11 +407,14 @@ class BrokerService:
         raw_hits: list[dict[str, Any]],
         final_hits: list[dict[str, Any]],
         revision: int,
+        latency_ms: float = 0.0,
+        chars: int = 0,
+        diary_decision: str = "skipped",
+        diary_hits_count: int = 0,
     ) -> None:
-        """向 audit_dir/recall.jsonl 追加单行召回审计记录（fail-open，绝不拖垮检索）。"""
+        """向 audit_dir/recall.jsonl 线程安全追加单行召回审计记录（fail-open，绝不拖垮检索）。"""
         try:
             audit_dir = self.config.broker.audit_dir
-            audit_dir.mkdir(parents=True, exist_ok=True)
             recall_path = audit_dir / "recall.jsonl"
             safe_query = redact_secrets(query)[:120]
             weak_count = sum(1 for h in raw_hits if bool(h.get("weak_evidence")))
@@ -271,10 +429,16 @@ class BrokerService:
                 "weak": weak_count,
                 "injected": bool(final_hits),
                 "revision": revision,
+                "latency_ms": round(float(latency_ms), 2),
+                "chars": int(chars),
+                "diary_decision": str(diary_decision),
+                "diary_hits_count": int(diary_hits_count),
             }
             line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
-            with recall_path.open("a", encoding="utf-8", newline="\n") as fh:
-                fh.write(line)
+            with self._audit_lock:
+                audit_dir.mkdir(parents=True, exist_ok=True)
+                with recall_path.open("a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(line)
         except Exception as exc:  # noqa: BLE001
             _logger.debug("failed to write recall audit (ignored): %s", exc)
 
@@ -294,9 +458,366 @@ class BrokerService:
         if not isinstance(raw_ids, list):
             raise ServiceError(400, "invalid_request", "ids list is required")
         ids = [str(x).strip() for x in raw_ids if str(x).strip()]
-        with self._write_lock:
+        with self._write_lock, self._cross_process_write_lock():
             acked = ack_notices(self._notices_path(), ids)
         return {"ok": True, "acked": acked}
+
+    def _prune_cooldowns_locked(self) -> None:
+        """在持有 _cooldown_lock 时清理空会话与超上限的旧会话键，防止内存无限增长。"""
+        if len(self._cooldowns) <= self._cooldown_max_sessions:
+            return
+        empty_keys = [k for k, v in self._cooldowns.items() if not v]
+        for k in empty_keys:
+            self._cooldowns.pop(k, None)
+        while len(self._cooldowns) > self._cooldown_max_sessions:
+            oldest = next(iter(self._cooldowns))
+            self._cooldowns.pop(oldest, None)
+
+    def _call_search_notes(
+        self,
+        query: str,
+        *,
+        k_override: int | None,
+        hops_override: int | None,
+        cooldown_blocked: set[str] | frozenset[str] = frozenset(),
+        inject_mode: bool = False,
+        note_types: list[str] | None = None,
+        path_prefix: str | None = None,
+        include_connected: bool | None = None,
+        include_excerpt: bool | None = None,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "k_override": k_override,
+            "hops_override": hops_override,
+        }
+        if cooldown_blocked:
+            kwargs["cooldown_blocked"] = cooldown_blocked
+        if include_connected is not None and _SEARCH_NOTES_ACCEPTS_INCLUDE_CONNECTED:
+            kwargs["include_connected"] = include_connected
+        elif inject_mode and _SEARCH_NOTES_ACCEPTS_INCLUDE_CONNECTED:
+            kwargs["include_connected"] = False
+        if include_excerpt is not None:
+            kwargs["include_excerpt"] = include_excerpt
+        if note_types:
+            kwargs["note_types"] = note_types
+        if path_prefix:
+            kwargs["path_prefix"] = path_prefix
+        return search_notes(self.config, query, **kwargs)
+
+    def _resolve_diary_search_fn(self):
+        if _retrieve_search_diary is not None:
+            return _retrieve_search_diary
+        try:
+            from agentbrain.retrieve import search_diary as fn  # type: ignore[attr-defined]
+
+            return fn
+        except ImportError:
+            return None
+
+    def _resolve_diary_guard_fn(self):
+        if should_recall_diary is not None:
+            return should_recall_diary
+        try:
+            from agentbrain.focus_guard import should_recall_diary as fn
+
+            return fn
+        except ImportError:
+            return None
+
+    def search_diary(
+        self,
+        payload: dict[str, Any],
+        *,
+        can_casual: bool = False,
+    ) -> dict[str, Any]:
+        """POST /v1/diary/search 与 MCP diary_search 共享入口。"""
+        query = str(payload.get("query") or "").strip()
+        if not query:
+            raise ServiceError(400, "invalid_request", "query is required")
+        ledger = str(payload.get("ledger") or "all").strip().lower()
+        raw_days = payload.get("days")
+        days: int | None = None
+        if raw_days is not None and str(raw_days).strip() != "":
+            try:
+                days = int(raw_days)
+            except (TypeError, ValueError) as exc:
+                raise ServiceError(400, "invalid_request", f"days must be integer: {exc}") from exc
+        try:
+            k = int(payload.get("k", 5))
+            max_chars = int(payload.get("max_chars", 600))
+            min_score = float(payload.get("min_score", 0.25))
+        except (TypeError, ValueError) as exc:
+            raise ServiceError(400, "invalid_request", f"invalid diary search parameter: {exc}") from exc
+
+        fn = self._resolve_diary_search_fn()
+        if fn is None:
+            return {"hits": [], "total_chars": 0, "truncated": False, "unavailable": True}
+        try:
+            return fn(
+                self.config,
+                query,
+                ledger=ledger,
+                days=days,
+                k=k,
+                max_chars=max_chars,
+                min_score=min_score,
+                can_casual=can_casual,
+            )
+        except DiaryGateError as exc:
+            raise ServiceError(403, "forbidden", str(exc)) from exc
+        except ValueError as exc:
+            raise ServiceError(400, "invalid_request", str(exc)) from exc
+
+    def _maybe_attach_diary_hits(
+        self,
+        result: dict[str, Any],
+        *,
+        query: str,
+        include_diary: str,
+        channel: str,
+        mode: str,
+        can_casual: bool,
+    ) -> tuple[str, int]:
+        """按 include_diary 策略决定是否召回日记片段并挂载到 result（不混入 hits）。"""
+        if include_diary not in ("auto", "always"):
+            return "skipped", 0
+
+        if include_diary == "auto":
+            guard_fn = self._resolve_diary_guard_fn()
+            if guard_fn is None:
+                result["diary_gate_reason"] = "guard_unavailable"
+                return "deny:guard_unavailable", 0
+            try:
+                allowed, reason = guard_fn(
+                    query,
+                    channel=channel,
+                    mode=mode,
+                    client_can_casual=can_casual,
+                    config=self.config,
+                )
+            except Exception as exc:  # noqa: BLE001 —— fail-open
+                _logger.debug("should_recall_diary failed (ignored): %s", exc)
+                result["diary_gate_reason"] = "guard_error"
+                return "deny:guard_error", 0
+            result["diary_gate_reason"] = str(reason)
+            if not allowed:
+                return f"deny:{reason}", 0
+            decision_prefix = f"allow:{reason}"
+        else:
+            result["diary_gate_reason"] = "always"
+            decision_prefix = "always"
+
+        search_fn = self._resolve_diary_search_fn()
+        if search_fn is None:
+            result["diary_hits"] = []
+            return f"{decision_prefix}:unavailable", 0
+        try:
+            diary_res = search_fn(
+                self.config,
+                query,
+                ledger="all",
+                days=None,
+                k=5,
+                max_chars=600,
+                min_score=0.25,
+                can_casual=can_casual,
+            )
+            hits = list(diary_res.get("hits") or []) if isinstance(diary_res, dict) else []
+        except Exception as exc:  # noqa: BLE001 —— fail-open
+            _logger.debug("search_diary failed during /v1/search (ignored): %s", exc)
+            hits = []
+        result["diary_hits"] = hits
+        return decision_prefix, len(hits)
+
+    def _read_clean_state_for_persona(self, max_chars: int) -> str:
+        """读取并清洗 STATE.md（剥离 frontmatter、HTML 注释、> 已废止、H1、关联/来源）。"""
+        entities_dir = self.config.profile_dir / "20_LongTerm" / "Entities"
+        target = entities_dir / "STATE.md"
+        if not target.is_file():
+            try:
+                cands = sorted(entities_dir.glob("STATE*.md"))
+                target = next((c for c in cands if c.is_file()), target)
+            except OSError:
+                return ""
+        if not target.is_file():
+            return ""
+        try:
+            raw = target.read_text(encoding="utf-8-sig")
+        except OSError:
+            return ""
+        body = _PERSONA_FRONTMATTER_RE.sub("", raw, count=1)
+        body = _PERSONA_HTML_COMMENT_RE.sub("", body)
+        body = _PERSONA_DEPRECATED_LINE_RE.sub("", body)
+        body = _PERSONA_H1_RE.sub("", body, count=1)
+        body = _PERSONA_META_SECTION_RE.sub("", body)
+        body = re.sub(r"\n{3,}", "\n\n", body).strip()
+        if not body:
+            return ""
+        return _truncate_on_sentence(body, max_chars)
+
+    def _read_recent_private_for_persona(
+        self,
+        *,
+        diary_days: int,
+        max_chars: int,
+        can_casual: bool,
+    ) -> tuple[list[dict[str, str]], bool]:
+        """读取近期私账摘录；受 diary.gate 与 can_casual 门控保护。"""
+        if self.config.memory.diary_gate and not can_casual:
+            return [], True
+        try:
+            diary_res = read_diary(
+                self.config,
+                ledger="private",
+                recent_days=diary_days,
+                can_casual=can_casual,
+            )
+        except DiaryGateError:
+            return [], True
+        except Exception as exc:  # noqa: BLE001
+            _logger.debug("persona_context recent_private failed (ignored): %s", exc)
+            return [], False
+
+        entries_out: list[dict[str, str]] = []
+        used = 0
+        for file_entry in diary_res.get("entries") or []:
+            date_str = str(file_entry.get("date") or "").strip()
+            raw_content = str(file_entry.get("content") or "")
+            bullets: list[tuple[str, str]] = []
+            for raw_line in raw_content.splitlines():
+                m = _PERSONA_DIARY_LINE_RE.match(raw_line.strip())
+                if not m:
+                    continue
+                time_str = m.group(1)
+                body = " ".join(m.group(2).split()).strip()
+                if not body or _PERSONA_DIARY_META_RE.search(body):
+                    continue
+                bullets.append((time_str, body))
+            # 每天取最新最多 3 条
+            for time_str, body in reversed(bullets[-3:]):
+                snippet = body if len(body) <= 120 else (body[:119].rstrip() + "…")
+                if entries_out and used + len(snippet) + 20 > max_chars:
+                    return entries_out, False
+                entries_out.append({"date": date_str, "time": time_str, "content": snippet})
+                used += len(snippet) + 20
+        return entries_out, False
+
+    def _read_box_inbox_for_persona(self, max_chars: int) -> list[dict[str, Any]]:
+        """物理隔离保险柜后，读取 BOX.md 的未读收件条目。"""
+        bp = box_path(self.config.profile_dir)
+        if not bp.is_file():
+            return []
+        try:
+            raw = bp.read_text(encoding="utf-8")
+        except OSError:
+            return []
+        safe_text = strip_box_vault_section(raw)
+        items = unread_items(safe_text, "收件")
+        out: list[dict[str, Any]] = []
+        used = 0
+        for idx, it in enumerate(items, start=1):
+            text = " ".join(it.text.split()).strip()
+            if not text:
+                continue
+            if out and used + len(text) + 16 > max_chars:
+                break
+            out.append({"index": idx, "date": it.date, "text": text})
+            used += len(text) + 16
+        return out
+
+    def _compute_time_gap_for_persona(self) -> dict[str, Any]:
+        """估算最近一次活动（索引更新或 STATE.md 修改）距今分钟数。"""
+        latest_dt: dt.datetime | None = None
+        db_path = self.config.broker.db_path
+        if db_path.exists():
+            try:
+                with connect_db(db_path) as conn:
+                    row = conn.execute(
+                        "SELECT updated_at FROM rev WHERE scope = ?",
+                        (self.config.memory.profile,),
+                    ).fetchone()
+                    if row and row["updated_at"]:
+                        ts = dt.datetime.fromisoformat(str(row["updated_at"]))
+                        if ts.tzinfo is None:
+                            ts = ts.replace(tzinfo=dt.timezone.utc)
+                        latest_dt = ts.astimezone(dt.timezone.utc)
+            except Exception:  # noqa: BLE001
+                pass
+        state_file = self.config.profile_dir / "20_LongTerm" / "Entities" / "STATE.md"
+        if state_file.is_file():
+            try:
+                st_dt = dt.datetime.fromtimestamp(state_file.stat().st_mtime, tz=dt.timezone.utc)
+                if latest_dt is None or st_dt > latest_dt:
+                    latest_dt = st_dt
+            except OSError:
+                pass
+        if latest_dt is None:
+            return {"minutes": None, "last_activity_at": None}
+        mins = max(0, int((dt.datetime.now(dt.timezone.utc) - latest_dt).total_seconds() // 60))
+        return {
+            "minutes": mins,
+            "last_activity_at": latest_dt.isoformat(timespec="seconds"),
+        }
+
+    def persona_context(
+        self,
+        payload: dict[str, Any],
+        *,
+        can_casual: bool = False,
+    ) -> dict[str, Any]:
+        """GET/POST /v1/persona/context：服务端统一出口，返回干净结构化人格上下文。"""
+        raw_parts = payload.get("parts")
+        if raw_parts is None or raw_parts == "":
+            requested_parts = ["state", "recent_private", "box_inbox", "time_gap"]
+        elif isinstance(raw_parts, str):
+            requested_parts = [p.strip().lower() for p in raw_parts.split(",") if p.strip()]
+        elif isinstance(raw_parts, list):
+            requested_parts = [str(p).strip().lower() for p in raw_parts if str(p).strip()]
+        else:
+            raise ServiceError(400, "invalid_request", "parts must be comma-separated string or list")
+
+        parts = [p for p in requested_parts if p in _PERSONA_ALLOWED_PARTS]
+        try:
+            max_chars = max(100, min(8000, int(payload.get("max_chars", 1200))))
+            diary_days = max(1, min(14, int(payload.get("diary_days", 3))))
+            state_max_chars = max(100, min(4000, int(payload.get("state_max_chars", 900))))
+        except (TypeError, ValueError) as exc:
+            raise ServiceError(400, "invalid_request", f"invalid persona context parameter: {exc}") from exc
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "profile": self.config.memory.profile,
+            "parts": parts,
+        }
+        remaining = max_chars
+
+        if "state" in parts:
+            state_limit = min(state_max_chars, remaining)
+            state_text = self._read_clean_state_for_persona(state_limit)
+            result["state"] = state_text
+            remaining = max(0, remaining - len(state_text))
+
+        if "recent_private" in parts:
+            priv_budget = max(200, remaining) if len(parts) == 1 else max(120, remaining)
+            priv_items, gated = self._read_recent_private_for_persona(
+                diary_days=diary_days,
+                max_chars=priv_budget,
+                can_casual=can_casual,
+            )
+            result["recent_private"] = priv_items
+            if gated:
+                result["recent_private_gated"] = True
+            used_priv = sum(len(it.get("content", "")) for it in priv_items)
+            remaining = max(0, remaining - used_priv)
+
+        if "box_inbox" in parts:
+            box_budget = max(200, remaining) if len(parts) == 1 else max(120, remaining)
+            result["box_inbox"] = self._read_box_inbox_for_persona(box_budget)
+
+        if "time_gap" in parts:
+            result["time_gap"] = self._compute_time_gap_for_persona()
+
+        return result
 
     def search(
         self,
@@ -305,6 +826,7 @@ class BrokerService:
         client_id: str = "default",
         can_casual: bool = False,
     ) -> dict[str, Any]:
+        t0 = time.perf_counter()
         query = str(payload.get("query") or "").strip()
         if not query:
             raise ServiceError(400, "invalid_request", "query is required")
@@ -314,19 +836,51 @@ class BrokerService:
         hops_override = int(hops_val) if hops_val is not None else None
         session_id = str(payload.get("session_id") or "").strip()
         inject_mode = bool(payload.get("inject", False))
+        include_diary = str(payload.get("include_diary") or "never").strip().lower()
+        if include_diary not in ("auto", "always", "never"):
+            raise ServiceError(
+                400,
+                "invalid_request",
+                f"include_diary must be auto/always/never, got: {include_diary!r}",
+            )
+        channel = str(payload.get("channel") or "").strip()
+        mode = str(payload.get("mode") or "").strip()
+        raw_types = payload.get("note_types") if payload.get("note_types") is not None else payload.get("types")
+        note_types = _parse_str_list(raw_types) if raw_types is not None else None
+        if not note_types:
+            note_types = None
+        raw_prefix = payload.get("path_prefix")
+        path_prefix = str(raw_prefix).strip() if raw_prefix is not None and str(raw_prefix).strip() else None
+        raw_inc_conn = payload.get("include_connected")
+        include_connected = bool(raw_inc_conn) if raw_inc_conn is not None else None
+        raw_inc_exc = payload.get("include_excerpt")
+        include_excerpt = bool(raw_inc_exc) if raw_inc_exc is not None else None
 
         if not session_id:
-            result = search_notes(
-                self.config,
+            result = self._call_search_notes(
                 query,
                 k_override=k_override,
                 hops_override=hops_override,
+                inject_mode=inject_mode,
+                note_types=note_types,
+                path_prefix=path_prefix,
+                include_connected=include_connected,
+                include_excerpt=include_excerpt,
             )
             raw_hits = list(result.get("hits") or [])
             if inject_mode:
                 result = filter_hits_for_inject(result, self.config.memory.proactive.prefetch_min_score)
+            diary_decision, diary_hits_count = self._maybe_attach_diary_hits(
+                result,
+                query=query,
+                include_diary=include_diary,
+                channel=channel,
+                mode=mode,
+                can_casual=can_casual,
+            )
             revision = get_current_revision(self.config)
             result["revision"] = revision
+            latency_ms = (time.perf_counter() - t0) * 1000.0
             self._write_recall_audit(
                 client_id=client_id,
                 session_id="",
@@ -334,6 +888,10 @@ class BrokerService:
                 raw_hits=raw_hits,
                 final_hits=list(result.get("hits") or []),
                 revision=revision,
+                latency_ms=latency_ms,
+                chars=int(result.get("total_chars") or 0),
+                diary_decision=diary_decision,
+                diary_hits_count=diary_hits_count,
             )
             pending_notices = self._pending_notices(limit=3)
             if pending_notices:
@@ -342,6 +900,7 @@ class BrokerService:
 
         cd_key = (client_id, session_id)
         with self._cooldown_lock:
+            self._prune_cooldowns_locked()
             session_cd = self._cooldowns.setdefault(cd_key, {})
             expired = [p for p, rem in session_cd.items() if rem - 1 <= 0]
             for p in expired:
@@ -350,12 +909,16 @@ class BrokerService:
                 session_cd[p] -= 1
             blocked = set(session_cd.keys())
 
-        result = search_notes(
-            self.config,
+        result = self._call_search_notes(
             query,
             k_override=k_override,
             hops_override=hops_override,
             cooldown_blocked=blocked,
+            inject_mode=inject_mode,
+            note_types=note_types,
+            path_prefix=path_prefix,
+            include_connected=include_connected,
+            include_excerpt=include_excerpt,
         )
         raw_hits = list(result.get("hits") or [])
         if inject_mode:
@@ -367,9 +930,19 @@ class BrokerService:
                 hit_path = str(hit.get("path") or "")
                 if hit_path:
                     session_cd[hit_path] = self._default_cooldown_turns
+            self._prune_cooldowns_locked()
 
+        diary_decision, diary_hits_count = self._maybe_attach_diary_hits(
+            result,
+            query=query,
+            include_diary=include_diary,
+            channel=channel,
+            mode=mode,
+            can_casual=can_casual,
+        )
         revision = get_current_revision(self.config)
         result["revision"] = revision
+        latency_ms = (time.perf_counter() - t0) * 1000.0
         self._write_recall_audit(
             client_id=client_id,
             session_id=session_id,
@@ -377,6 +950,10 @@ class BrokerService:
             raw_hits=raw_hits,
             final_hits=list(result.get("hits") or []),
             revision=revision,
+            latency_ms=latency_ms,
+            chars=int(result.get("total_chars") or 0),
+            diary_decision=diary_decision,
+            diary_hits_count=diary_hits_count,
         )
         if self.config.memory.proactive.enabled:
             receipts = self._proactive_store().list_pending_receipts(
@@ -422,7 +999,13 @@ class BrokerService:
         if rel_path.lower().startswith("30_diary/private/") and self.config.memory.diary_gate and not can_casual:
             raise ServiceError(403, "forbidden", "private diary gate is enabled")
 
+        is_box = _is_box_note_path(rel_path)
+        if is_box and block_name and "保险柜" in block_name:
+            raise ServiceError(403, "forbidden", "BOX vault section is not readable")
+
         raw = candidate.read_text(encoding="utf-8")
+        if is_box:
+            raw = strip_box_vault_section(raw)
         parsed = parse_note(candidate, raw)
         content = raw
         if block_name:
@@ -505,8 +1088,9 @@ class BrokerService:
                         aliases = fm.get("aliases") or []
                         if isinstance(aliases, list) and any(str(a).strip() == stem for a in aliases):
                             return rel
+            return None
 
-        # 索引库未命中或尚未建库时，回退扫描允许目录
+        # 仅在索引库尚未建立时，才回退扫描允许目录（轻量只读 frontmatter，不执行完整 parse_note）
         for subdir in ("20_LongTerm", "10_Working"):
             base = self.config.profile_dir / subdir
             if not base.exists() or base.is_symlink():
@@ -520,11 +1104,17 @@ class BrokerService:
                 if md.stem == stem or md.name == title_ref:
                     return "/".join(rel_parts)
                 try:
-                    parsed = parse_note(md, md.read_text(encoding="utf-8", errors="replace"))
-                    if str(parsed.frontmatter.get("title") or "").strip() == stem:
-                        return "/".join(rel_parts)
-                except OSError:
+                    raw = md.read_text(encoding="utf-8", errors="replace")
+                    fm, _ = split_frontmatter(raw)
+                except Exception:  # noqa: BLE001
                     continue
+                if str(fm.get("title") or "").strip() == stem:
+                    return "/".join(rel_parts)
+                aliases = fm.get("aliases") or []
+                if isinstance(aliases, str):
+                    aliases = [aliases]
+                if isinstance(aliases, list) and any(str(a).strip() == stem for a in aliases):
+                    return "/".join(rel_parts)
         return None
 
     def get_note(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -547,6 +1137,8 @@ class BrokerService:
                 raise ServiceError(404, "not_found", f"note file missing: {rel_path}")
 
         raw = candidate.read_text(encoding="utf-8")
+        if _is_box_note_path(rel_path):
+            raw = strip_box_vault_section(raw)
         parsed = parse_note(candidate, raw)
         fm = parsed.frontmatter
         summary = " ".join(str(fm.get("summary") or "").split()).strip()
@@ -634,42 +1226,14 @@ class BrokerService:
 
         safe_stem = _sanitize_filename(title_raw)
         upsert = bool(payload.get("upsert"))
+        force = bool(payload.get("force", False))
         previous_content = str(payload.get("previous_content") or "").strip()
+        is_entities_dir = target_subdir.lower() == "20_longterm/entities"
 
-        created_str = today_str
-        existing_target: Path | None = None
-        if upsert:
-            existing_target = _find_upsert_target(target_dir, safe_stem, previous_content, tags)
-        if upsert and "hermes-mirror" in tags and existing_target is None:
-            return {
-                "ok": True,
-                "path": None,
-                "title": title_raw,
-                "revision": get_current_revision(self.config),
-                "orphan_warning": False,
-                "suggested_links": [],
-                "skipped": "mirror_no_target",
-            }
-        target_dir.mkdir(parents=True, exist_ok=True)
-        if existing_target is not None:
-            # 镜像/更新语义：原地覆盖，保留原文件路径与 created，不再另存带时间戳的副本
-            target_file = existing_target
-            try:
-                prev_meta = parse_note(
-                    existing_target,
-                    existing_target.read_text(encoding="utf-8", errors="replace"),
-                ).frontmatter or {}
-            except Exception:  # noqa: BLE001
-                prev_meta = {}
-            created_str = str(prev_meta.get("created") or "").strip() or today_str
-            prev_title = str(prev_meta.get("title") or "").strip()
-            if prev_title:
-                title_raw = prev_title
+        if "proactive_owned" in payload and payload.get("proactive_owned") is not None:
+            proactive_owned = bool(payload.get("proactive_owned"))
         else:
-            target_file = target_dir / f"{safe_stem}.md"
-            if target_file.exists():
-                stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-                target_file = target_dir / f"{safe_stem}-{stamp}.md"
+            proactive_owned = True
 
         summary_raw = " ".join(str(payload.get("summary") or "").split()).strip()
         if summary_raw:
@@ -677,39 +1241,99 @@ class BrokerService:
         else:
             summary_val = _derive_fallback_summary(content, max_chars=100)
 
-        fm_lines = [
-            "---",
-            f"type: {note_type}",
-            f"summary: {json.dumps(summary_val, ensure_ascii=False)}",
-            f"created: {created_str}",
-            f"updated: {today_str}",
-            f"source: {identity.display_source}",
-            f"domain: {identity.domain}",
-            f"tags: {json.dumps(tags, ensure_ascii=False)}",
-            "status: active",
-            f"supersedes: {json.dumps(supersedes, ensure_ascii=False) if supersedes else 'null'}",
-            f"fact_key: {json.dumps(fact_key, ensure_ascii=False) if fact_key else 'null'}",
-            f"keys: {json.dumps(keys, ensure_ascii=False)}",
-            f"keys2: {json.dumps(keys2, ensure_ascii=False)}",
-            f"order: {order}",
-        ]
-        if "hermes-mirror" in tags:
-            # 记录本次正文的指纹：下一次编辑记忆时据此精确命中同一条，不必靠标题猜
-            fm_lines.append(f"mirror_hash: {hashlib.sha256(_norm_text(content).encode('utf-8')).hexdigest()}")
-        if aliases:
-            fm_lines.append(f"aliases: {json.dumps(aliases, ensure_ascii=False)}")
-        fm_lines.append("---")
-        body_lines = [f"# {title_raw}", "", content]
-        if links:
-            body_lines.append("")
-            body_lines.append("## 关联")
-            for link in links:
-                clean_link = link.strip("[]")
-                body_lines.append(f"- related_to [[{clean_link}]]")
+        with self._write_lock, self._cross_process_write_lock():
+            created_str = today_str
+            existing_target: Path | None = None
+            if upsert:
+                existing_target = _find_upsert_target(target_dir, safe_stem, previous_content, tags)
+            if upsert and "hermes-mirror" in tags and existing_target is None:
+                return {
+                    "ok": True,
+                    "path": None,
+                    "title": title_raw,
+                    "revision": get_current_revision(self.config),
+                    "orphan_warning": False,
+                    "suggested_links": [],
+                    "skipped": "mirror_no_target",
+                }
 
-        full_text = "\n".join(fm_lines + body_lines) + "\n"
+            if existing_target is not None:
+                # 镜像/更新语义：原地覆盖，保留原文件路径与 created，不再另存带时间戳的副本
+                target_file = existing_target
+                try:
+                    prev_meta = parse_note(
+                        existing_target,
+                        existing_target.read_text(encoding="utf-8", errors="replace"),
+                    ).frontmatter or {}
+                except Exception:  # noqa: BLE001
+                    prev_meta = {}
 
-        with self._write_lock:
+                raw_po = prev_meta.get("proactive_owned")
+                is_proactive_owned = raw_po is True or str(raw_po or "").strip().lower() == "true"
+                is_mirror = "hermes-mirror" in tags
+                if not is_proactive_owned and not is_mirror and not force:
+                    raise ServiceError(
+                        409,
+                        "conflict",
+                        f"refusing to overwrite manual note without proactive_owned: {existing_target.name}",
+                    )
+
+                created_str = str(prev_meta.get("created") or "").strip() or today_str
+                prev_title = str(prev_meta.get("title") or "").strip()
+                if prev_title:
+                    title_raw = prev_title
+            else:
+                if is_entities_dir and f"{safe_stem}.md".lower() not in _ENTITIES_WHITELIST_LOWER:
+                    raise ServiceError(
+                        400,
+                        "invalid_request",
+                        f"20_LongTerm/Entities/ 仅允许白名单文件 (Lily.md / STATE.md / BOX.md)，禁止新建: {safe_stem}.md",
+                    )
+                target_file = target_dir / f"{safe_stem}.md"
+                if target_file.exists():
+                    if is_entities_dir:
+                        raise ServiceError(
+                            400,
+                            "invalid_request",
+                            f"20_LongTerm/Entities/ 禁止新建非白名单副本: {target_file.name}",
+                        )
+                    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+                    target_file = target_dir / f"{safe_stem}-{stamp}.md"
+
+            target_dir.mkdir(parents=True, exist_ok=True)
+            fm_lines = [
+                "---",
+                f"type: {note_type}",
+                f"title: {json.dumps(title_raw, ensure_ascii=False)}",
+                f"proactive_owned: {'true' if proactive_owned else 'false'}",
+                f"summary: {json.dumps(summary_val, ensure_ascii=False)}",
+                f"created: {created_str}",
+                f"updated: {today_str}",
+                f"source: {identity.display_source}",
+                f"domain: {identity.domain}",
+                f"tags: {json.dumps(tags, ensure_ascii=False)}",
+                "status: active",
+                f"supersedes: {json.dumps(supersedes, ensure_ascii=False) if supersedes else 'null'}",
+                f"fact_key: {json.dumps(fact_key, ensure_ascii=False) if fact_key else 'null'}",
+                f"keys: {json.dumps(keys, ensure_ascii=False)}",
+                f"keys2: {json.dumps(keys2, ensure_ascii=False)}",
+                f"order: {order}",
+            ]
+            if "hermes-mirror" in tags:
+                # 记录本次正文的指纹：下一次编辑记忆时据此精确命中同一条，不必靠标题猜
+                fm_lines.append(f"mirror_hash: {hashlib.sha256(_norm_text(content).encode('utf-8')).hexdigest()}")
+            if aliases:
+                fm_lines.append(f"aliases: {json.dumps(aliases, ensure_ascii=False)}")
+            fm_lines.append("---")
+            body_lines = [f"# {title_raw}", "", content]
+            if links:
+                body_lines.append("")
+                body_lines.append("## 关联")
+                for link in links:
+                    clean_link = link.strip("[]")
+                    body_lines.append(f"- related_to [[{clean_link}]]")
+
+            full_text = "\n".join(fm_lines + body_lines) + "\n"
             atomic_write_text(target_file, full_text)
             stats = reindex(self.config)
 
@@ -738,6 +1362,140 @@ class BrokerService:
             "suggested_links": suggested_links,
         }
 
+    def write_fact_section(
+        self,
+        *,
+        rel_path: str,
+        section_title: str,
+        section_key: str,
+        content: str,
+    ) -> dict[str, Any]:
+        """在线程锁 + 跨进程文件锁内把 fact 小节并入已有大类页，并重索引、刷新小节活跃度与 agy 规则。"""
+        clean_content = str(content or "").strip()
+        if not clean_content:
+            raise ServiceError(400, "invalid_request", "content is required")
+        clean_rel = str(rel_path or "").replace("\\", "/").strip()
+        if not clean_rel:
+            raise ServiceError(400, "invalid_request", "rel_path is required")
+        norm_key = normalize_section_key(section_key) or str(section_key or "").strip()
+        if not norm_key:
+            raise ServiceError(400, "invalid_request", "section_key is required")
+
+        with self._write_lock, self._cross_process_write_lock():
+            try:
+                changed = upsert_page_section(
+                    self.config.profile_dir / clean_rel,
+                    section_title,
+                    norm_key,
+                    clean_content,
+                )
+            except ValueError as exc:
+                raise ServiceError(400, "invalid_request", str(exc)) from exc
+            if changed:
+                stats = reindex(self.config)
+                revision = stats.revision
+            else:
+                revision = get_current_revision(self.config)
+            touch_sections_access(self.config, [(clean_rel, norm_key)], as_update=True)
+
+        self._sync_agy_quiet()
+        return {
+            "ok": True,
+            "path": clean_rel,
+            "title": section_title,
+            "merged": True,
+            "section_key": norm_key,
+            "revision": revision,
+        }
+
+    def write_note_mcp(
+        self,
+        payload: dict[str, Any],
+        *,
+        identity: AuthIdentity,
+    ) -> dict[str, Any]:
+        """MCP memory_write 统一入口：fact 优先就地并入已有大类页（含显式传入已有 FACT-NN 页名），否则规范化命名后写入。"""
+        content = str(payload.get("content") or "")
+        note_type = str(payload.get("type") or "fact").strip().lower()
+        title = payload.get("title")
+        fact_key = payload.get("fact_key")
+        section_key = payload.get("section_key")
+        merge_into = payload.get("merge_into")
+
+        effective_title = str(title).strip() if title is not None and str(title).strip() else None
+        if not effective_title:
+            first_line = (
+                content.splitlines()[0].lstrip("#").strip()
+                if content.strip()
+                else ""
+            )
+            effective_title = first_line[:60] or None
+
+        if note_type == "fact" and effective_title and not fact_key:
+            if re.match(r"^FACT-\d{2}-", effective_title):
+                # 若传入的是已有大类页文件名（如 FACT-01-工作），直接并入该页而非生成时间戳违规副本；
+                # 若为显式新编号（如 FACT-04-新大类）且文件不存在，则走下方 write_note 新建。
+                safe_stem = _sanitize_filename(effective_title)
+                existing_fact = self.config.profile_dir / "20_LongTerm" / "Facts" / f"{safe_stem}.md"
+                if existing_fact.is_file():
+                    rel = existing_fact.relative_to(self.config.profile_dir).as_posix()
+                    page_title = existing_fact.stem.split("-", 2)[-1]
+                    clean_sec_key = str(section_key or "").strip()
+                    first_line = (
+                        content.splitlines()[0].lstrip("#").strip()[:60]
+                        if content.strip()
+                        else ""
+                    )
+                    sec_title = (
+                        clean_sec_key.split(".")[-1].strip()
+                        if clean_sec_key
+                        else (first_line or page_title)
+                    )
+                    key = clean_sec_key or f"{page_title}.{sec_title}"
+                    return self.write_fact_section(
+                        rel_path=rel,
+                        section_title=sec_title,
+                        section_key=key,
+                        content=content,
+                    )
+            else:
+                rel = None
+                if merge_into:
+                    rel = _find_merge_target_path(self.config, str(merge_into))
+                if rel is None:
+                    rel = _find_section_root_target(self.config, "fact", section_key)
+                if rel is None:
+                    rel = _find_merge_target_path(self.config, effective_title)
+                if rel is None:
+                    rel = _find_merge_target_path(self.config, "工作")
+                if rel is not None:
+                    page_title = Path(rel).stem.split("-", 2)[-1]
+                    key = str(section_key or "").strip() or f"{page_title}.{effective_title}"
+                    return self.write_fact_section(
+                        rel_path=rel,
+                        section_title=effective_title,
+                        section_key=key,
+                        content=content,
+                    )
+
+        normalized_title = (
+            normalize_note_title(self.config.profile_dir, note_type, effective_title)
+            if effective_title
+            else title
+        )
+        return self.write_note(
+            {
+                "content": content,
+                "type": note_type,
+                "links": payload.get("links") or [],
+                "tags": payload.get("tags") or [],
+                "supersedes": payload.get("supersedes"),
+                "fact_key": fact_key,
+                "title": normalized_title,
+            },
+            identity=identity,
+        )
+
     def handoff(
         self,
         payload: dict[str, Any],
@@ -749,7 +1507,7 @@ class BrokerService:
             return read_handoff(self.config)
         if action == "upsert":
             try:
-                with self._write_lock:
+                with self._write_lock, self._cross_process_write_lock():
                     result = upsert_handoff(
                         self.config,
                         task_key=str(payload.get("task_key") or ""),
@@ -775,7 +1533,7 @@ class BrokerService:
         ledger = str(payload.get("ledger") or "public").strip().lower()
         try:
             if action == "append":
-                with self._write_lock:
+                with self._write_lock, self._cross_process_write_lock():
                     result = append_diary(
                         self.config,
                         ledger=ledger,
@@ -840,6 +1598,11 @@ class BrokerService:
             "revision": revision,
             "updated_at": updated_at,
             "index_age_seconds": index_age_seconds,
+            "pid": os.getpid(),
+            "started_at": _PROCESS_STARTED_AT,
+            "code_fingerprint": _CODE_FINGERPRINT,
+            "config_mtime": self._config_mtime(),
+            "soul_drift": self._check_soul_drift(),
         }
 
     def _proactive_store(self):
@@ -1060,6 +1823,7 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
     """HTTP 请求处理器：所有错误与响应一律返回 UTF-8 JSON。"""
 
     protocol_version = "HTTP/1.1"
+    timeout = 15
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -1100,7 +1864,8 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
 
     def _handle_request(self, method: str) -> None:
         svc: BrokerService = self.server.service  # type: ignore[attr-defined]
-        path = urlparse(self.path).path
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path
 
         try:
             if method == "GET" and path == "/healthz":
@@ -1115,6 +1880,11 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/v1/review/status":
                 self._send_json(200, svc.review_status())
                 return
+            if method == "GET" and path == "/v1/persona/context":
+                qs = parse_qs(parsed_url.query, keep_blank_values=False)
+                params: dict[str, Any] = {k: v[-1] for k, v in qs.items() if v}
+                self._send_json(200, svc.persona_context(params, can_casual=identity.can_casual))
+                return
 
             if method == "POST":
                 payload = self._read_json_body()
@@ -1126,6 +1896,12 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                     return
                 if path == "/v1/search":
                     self._send_json(200, svc.search(payload, client_id=identity.client_id, can_casual=identity.can_casual))
+                    return
+                if path == "/v1/diary/search":
+                    self._send_json(200, svc.search_diary(payload, can_casual=identity.can_casual))
+                    return
+                if path == "/v1/persona/context":
+                    self._send_json(200, svc.persona_context(payload, can_casual=identity.can_casual))
                     return
                 if path == "/v1/read":
                     self._send_json(200, svc.read_note(payload, can_casual=identity.can_casual))
@@ -1166,6 +1942,7 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
         except ServiceError as exc:
             self._send_json(exc.status_code, {"error": exc.error, "detail": exc.detail})
         except Exception as exc:
+            _logger.exception("Unhandled error in %s %s", method, path)
             self._send_json(500, {"error": "internal_error", "detail": str(exc)})
 
     def do_GET(self) -> None:

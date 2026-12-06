@@ -51,7 +51,20 @@ _SECTION_KEY_COMMENT_RE = re.compile(r"^<!--\s*section_key:\s*(.+?)\s*-->$")
 _TAIL_META_H2_RE = re.compile(r"^##\s+(?:关联|来源)\s*$")
 _H1_OR_H2_RE = re.compile(r"^#{1,2}\s+")
 _MANAGED_END_MARKER = "<!-- agentbrain:managed:end -->"
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_DEPRECATED_QUOTE_LINE_RE = re.compile(r"^\s*>\s*(?:\*\*|__)?已废止.*$", re.MULTILINE)
 _HEADING_EDGE_PUNCT = " \t\r\n.,;:!?\"'`~()[]{}<>-_=+/\\|·•—–，。；：！？、“”‘’（）【】《》「」『』"
+
+
+def sanitize_for_index(text: str) -> str:
+    """净化送入 FTS5 与分块的文本：剥离所有 HTML 注释与正文 `> 已废止...` 引用行。
+
+    仅作用于索引/检索侧，不修改磁盘上的原始 Markdown 文件。
+    """
+    cleaned = _HTML_COMMENT_RE.sub("", str(text or ""))
+    cleaned = _DEPRECATED_QUOTE_LINE_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 def normalize_section_key(raw: Any) -> str | None:
@@ -405,13 +418,14 @@ def chunk_body_with_sections(
             sec_text = "\n".join(body_lines).strip()
             sections.append(ParsedSection(key=resolved_key, heading=heading, text=sec_text))
 
-            seg_text = "\n".join(lines).strip()
+            # 先完成 section_key 提取，再净化送入 FTS5 / chunks 的文本
+            seg_text = sanitize_for_index("\n".join(lines))
             seg_chunks = _chunk_paragraphs(seg_text, max_chunk_chars=max_chunk_chars)
             for ch in seg_chunks:
                 chunks.append(ch)
                 chunk_sections.append((resolved_key, heading))
         else:
-            seg_text = "\n".join(lines).strip()
+            seg_text = sanitize_for_index("\n".join(lines))
             seg_chunks = _chunk_paragraphs(seg_text, max_chunk_chars=max_chunk_chars)
             for ch in seg_chunks:
                 chunks.append(ch)

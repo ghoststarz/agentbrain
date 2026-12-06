@@ -155,7 +155,8 @@ def test_state_note_fixed_path_and_in_place_section_replacement(tmp_path: Path) 
     assert entity_files2 == ["STATE.md"]
     text2 = state_file.read_text(encoding="utf-8")
     assert "晚上把 state 改造和测试跑通了，精神还不错。" in text2
-    assert "> 已废止（2026-11-27）：刚结束公司实习第一天，晚上回来整理记忆系统。" in text2
+    # ADR-13/34（H-3）：STATE.md 增量就地更新，不再往正文堆 `> 已废止` 历史块
+    assert "> 已废止" not in text2
     # 另一个槽位原样保留
     assert "<!-- section_key: 状态.这几天 -->" in text2
     assert "这几天在熟悉公司旧策划文档" in text2

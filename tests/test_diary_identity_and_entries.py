@@ -488,18 +488,20 @@ def test_s3_long_context_splits_parallel_and_completes_only_when_both_succeed(tm
         "nightly:2026-11-19:rev:1:diary",
     }
 
-    # 两路并行认领：互不阻塞
+    # 先认领 nightly_work，其未进入终态前 nightly_diary 不抢跑（P-2 顺序依赖）
     j1 = store.claim_job("w-1")
-    j2 = store.claim_job("w-2")
-    assert j1 is not None and j2 is not None
-    assert {j1.job_type, j2.job_type} == {"nightly_work", "nightly_diary"}
-    assert store.claim_job("w-3") is None
+    assert j1 is not None and j1.job_type == "nightly_work"
+    assert store.claim_job("w-early") is None
 
-    # 先完成其中一路：窗口尚未 completed
+    # 完成第一路：窗口尚未 completed，但 nightly_diary 放行可认领
     store.ack_job_success(j1.job_id, j1.lease_token, outcome="applied", summary={"applied": 1})
     win_mid = next(w for w in store.get_status()["nightly_windows"] if w["window_id"] == "2026-11-19")
     assert win_mid["status"] != "completed"
     assert win_mid["completed_revision"] == 0
+
+    j2 = store.claim_job("w-2")
+    assert j2 is not None and j2.job_type == "nightly_diary"
+    assert store.claim_job("w-3") is None
 
     # 完成第二路后：窗口才 completed
     store.ack_job_success(j2.job_id, j2.lease_token, outcome="applied", summary={"applied": 3})
@@ -719,8 +721,10 @@ def test_s3_split_one_branch_fails_requeue_only_failed_branch(tmp_path: Path) ->
     win_mid = next(w for w in store.get_status()["nightly_windows"] if w["window_id"] == "2026-11-19")
     assert win_mid["status"] != "completed"
 
-    # 窗口重开 tick：只复位失败的 diary 一路，不重跑已成功的 work
+    # 窗口重开 tick：冷却期内不立刻复活，超过 30 分钟冷却后只复位失败的 diary 一路，不重跑已成功的 work
     diary_should_fail = False
+    assert store.tick().windows_requeued_dead == 0
+    clock.advance(minutes=31)
     t2 = store.tick()
     assert t2.windows_requeued_dead == 1
     assert t2.jobs_created == 0
@@ -766,9 +770,11 @@ def test_s3_nightly_diary_compacts_oversized_events_with_digests(tmp_path: Path)
         {"digests": ["- 分段 1：上午完成了模块拆分"]},
     )
     j1 = store.claim_job("w-1")
+    assert j1 is not None and j1.job_type == "nightly_work"
+    store.ack_job_success(j1.job_id, j1.lease_token, outcome="applied", summary={"applied": 1})
     j2 = store.claim_job("w-2")
-    assert j1 is not None and j2 is not None
-    diary_job = j1 if j1.job_type == "nightly_diary" else j2
+    assert j2 is not None and j2.job_type == "nightly_diary"
+    diary_job = j2
     segs, _ = segment_job_prompts_with_snapshots(
         cfg,
         diary_job,

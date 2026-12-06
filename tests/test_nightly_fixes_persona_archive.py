@@ -253,7 +253,9 @@ def test_req3_dead_nightly_job_requeued_once_by_tick(tmp_path: Path) -> None:
     )
     assert new_status == "dead"
 
-    # 第一次 tick：将 dead nightly 原位复位为 pending，计数 = 1，保留 last_error，写 receipt
+    # 冷却期内不立即复活；超过 30 分钟冷却后 tick 将 dead nightly 原位复位为 pending
+    assert store.tick().windows_requeued_dead == 0
+    clock.advance(minutes=31)
     t2 = store.tick()
     assert t2.windows_requeued_dead == 1
     st = store.get_status()

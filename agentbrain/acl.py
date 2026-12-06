@@ -6,11 +6,22 @@ import hashlib
 import hmac
 import json
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from agentbrain.config import AppConfig, default_runtime_root
+
+_TOKENS_CACHE_LOCK = threading.Lock()
+_TOKENS_CACHE: dict[Path, tuple[int, int, dict[str, str]]] = {}
+_TOKENS_CACHE_MAX_ENTRIES = 64
+
+
+def clear_tokens_cache() -> None:
+    """清空 tokens.json 内存缓存（主要用于测试或强制重载）。"""
+    with _TOKENS_CACHE_LOCK:
+        _TOKENS_CACHE.clear()
 
 
 def default_tokens_path() -> Path:
@@ -59,22 +70,47 @@ def hash_token(token: str) -> str:
 
 
 def _load_tokens_map(path: Path) -> dict[str, str]:
-    """加载并校验 tokens.json；缺失或损坏时抛出 503 AuthError。"""
-    if not path.exists():
-        raise AuthError(503, "auth_unavailable", f"tokens file missing: {path}")
+    """加载并校验 tokens.json（带基于 (mtime_ns, size) 的内存缓存）；缺失或损坏时抛出 503 AuthError。"""
+    cache_key = path.resolve()
+    try:
+        st = path.stat()
+    except OSError as exc:
+        with _TOKENS_CACHE_LOCK:
+            _TOKENS_CACHE.pop(cache_key, None)
+        raise AuthError(503, "auth_unavailable", f"tokens file missing: {path}") from exc
+
+    sig_mtime = st.st_mtime_ns
+    sig_size = st.st_size
+    with _TOKENS_CACHE_LOCK:
+        cached = _TOKENS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig_mtime and cached[1] == sig_size:
+            return cached[2]
+
     try:
         raw: Any = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        with _TOKENS_CACHE_LOCK:
+            _TOKENS_CACHE.pop(cache_key, None)
         raise AuthError(503, "auth_unavailable", f"tokens file unreadable or invalid: {exc}") from exc
 
     if not isinstance(raw, dict):
+        with _TOKENS_CACHE_LOCK:
+            _TOKENS_CACHE.pop(cache_key, None)
         raise AuthError(503, "auth_unavailable", "tokens file must be a JSON object")
 
     tokens_map: dict[str, str] = {}
     for k, v in raw.items():
         if not isinstance(k, str) or not isinstance(v, str):
+            with _TOKENS_CACHE_LOCK:
+                _TOKENS_CACHE.pop(cache_key, None)
             raise AuthError(503, "auth_unavailable", "tokens entries must map string hash to string client_id")
         tokens_map[k.lower()] = v
+
+    with _TOKENS_CACHE_LOCK:
+        if len(_TOKENS_CACHE) >= _TOKENS_CACHE_MAX_ENTRIES and cache_key not in _TOKENS_CACHE:
+            oldest_key = next(iter(_TOKENS_CACHE))
+            _TOKENS_CACHE.pop(oldest_key, None)
+        _TOKENS_CACHE[cache_key] = (sig_mtime, sig_size, tokens_map)
     return tokens_map
 
 

@@ -24,6 +24,43 @@ from agentbrain.proactive_redaction import redact_secrets
 from agentbrain.proactive_worker import run_worker_once, segment_job_prompts
 
 
+_RUNNER_LOG_MAX_BYTES = 5 * 1024 * 1024
+_RUNNER_HEARTBEAT_INTERVAL_SECONDS = 3600.0
+
+
+def _is_idle_cycle_result(res: Any) -> bool:
+    """判断一次 run_cycle 返回是否属于完全空转（无入库、无建任务、无处理、无清理、无报错）。"""
+    if not isinstance(res, dict):
+        return False
+    if res.get("error"):
+        return False
+    tick = res.get("tick") if isinstance(res.get("tick"), dict) else {}
+    counters = (
+        res.get("jobs_processed"),
+        res.get("events_ingested"),
+        res.get("ide_turns"),
+        res.get("hermes_turns"),
+        res.get("hermes_ingested"),
+        res.get("events_pruned"),
+        tick.get("jobs_created"),
+        tick.get("windows_reopened"),
+        tick.get("windows_requeued_dead"),
+    )
+    return all(int(v or 0) == 0 for v in counters)
+
+
+def _rotate_log_if_needed(log_path: Path, max_bytes: int = _RUNNER_LOG_MAX_BYTES) -> None:
+    """超过 max_bytes 时将日志轮转为 .1 备份（仅保留 1 份）。"""
+    if max_bytes <= 0 or not log_path.exists():
+        return
+    try:
+        if log_path.stat().st_size >= max_bytes:
+            backup = log_path.with_name(log_path.name + ".1")
+            os.replace(log_path, backup)
+    except OSError:
+        pass
+
+
 class ProactiveRunner:
     """受控后台主动评审循环：enabled=False 时绝不启动线程或发起任何网络请求。"""
 
@@ -43,6 +80,8 @@ class ProactiveRunner:
         self._thread: threading.Thread | None = None
         self._lease_token: str | None = None
         self._last_ide_scan_utc: dt.datetime | None = None
+        self._last_heartbeat_log_utc: dt.datetime | None = None
+        self._idle_cycles_since_log: int = 0
         self.last_ide_report: IdeScanReport | None = None
         self.last_hermes_report: HermesStateDbScanReport | None = None
         self.last_error: str | None = None
@@ -50,16 +89,52 @@ class ProactiveRunner:
     def _make_store(self) -> ProactiveStore:
         return ProactiveStore.from_app_config(self.config, clock=self.clock)
 
-    def _log_cycle(self, payload: dict[str, Any]) -> None:
-        """把后台周期结果追加到运行日志（只含计数与错误，不含对话正文）。"""
+    def _log_cycle(
+        self,
+        payload: dict[str, Any],
+        *,
+        max_bytes: int = _RUNNER_LOG_MAX_BYTES,
+        heartbeat_interval_seconds: float = _RUNNER_HEARTBEAT_INTERVAL_SECONDS,
+    ) -> bool:
+        """把后台周期结果追加到运行日志（只含计数与错误，不含对话正文）。
+
+        空转周期不刷盘，仅在有变更、有错误或距上次写入满 1 小时时输出 1 条心跳汇总；
+        日志文件超过 5MB 时自动轮转并保留 1 份 .1 备份。
+        """
         try:
+            now_utc = ensure_utc(self.clock.now_utc())
+            is_ok_cycle = payload.get("ok") is True and "cycle" in payload
+            if is_ok_cycle and _is_idle_cycle_result(payload.get("cycle")):
+                self._idle_cycles_since_log += 1
+                if self._last_heartbeat_log_utc is None:
+                    self._last_heartbeat_log_utc = now_utc
+                    return False
+                elapsed = (now_utc - self._last_heartbeat_log_utc).total_seconds()
+                if elapsed < heartbeat_interval_seconds:
+                    return False
+                record = {
+                    "ts": now_utc.isoformat(),
+                    "ok": True,
+                    "heartbeat": True,
+                    "idle_cycles": self._idle_cycles_since_log,
+                    "cycle": payload["cycle"],
+                }
+                self._idle_cycles_since_log = 0
+                self._last_heartbeat_log_utc = now_utc
+            else:
+                record = {"ts": now_utc.isoformat(), **payload}
+                self._idle_cycles_since_log = 0
+                self._last_heartbeat_log_utc = now_utc
+
             log_dir = self.config.broker.log_dir
             log_dir.mkdir(parents=True, exist_ok=True)
-            record = {"ts": ensure_utc(self.clock.now_utc()).isoformat(), **payload}
-            with (log_dir / "proactive-runner.jsonl").open("a", encoding="utf-8") as fh:
+            log_path = log_dir / "proactive-runner.jsonl"
+            _rotate_log_if_needed(log_path, max_bytes=max_bytes)
+            with log_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            return True
         except Exception:
-            pass
+            return False
 
     def _persist_runner_status(self, store: ProactiveStore) -> None:
         try:

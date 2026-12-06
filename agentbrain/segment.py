@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import re
 
-# 匹配连续的 CJK 汉字或连续的 ASCII 字母数字
+# 匹配连续的 CJK 汉字、复合标识符（ADR-03 / FACT-01 / memory_write）或连续 ASCII 字母数字
 _CJK_RANGE = r"\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff"
-_TOKEN_RUN_RE = re.compile(rf"[{_CJK_RANGE}]+|[A-Za-z0-9]+")
+_COMPOUND_ID_PATTERN = r"[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)+"
+_TOKEN_RUN_RE = re.compile(rf"[{_CJK_RANGE}]+|{_COMPOUND_ID_PATTERN}|[A-Za-z0-9]+")
+_COMPOUND_SEP_RE = re.compile(r"[-_.]+")
 _CJK_CHAR_RE = re.compile(rf"^[{_CJK_RANGE}]$")
 
 # 查询侧中文功能词停用表：仅在 segment_query() 中过滤，不影响索引分词
@@ -37,23 +39,42 @@ def is_evidence_token(token: str) -> bool:
 
 
 def segment_text(text: str) -> list[str]:
-    """将文本切分为 CJK 重叠二元组与小写 ASCII token 列表。
+    """将文本切分为 CJK 重叠二元组与小写 ASCII/复合标识符 token 列表。
 
     - 长度 >= 2 的连续 CJK 片段切分为重叠二元组；
-    - 长度为 1 的 CJK 片段保留为单字 token（检索时不计入证据）；
-    - ASCII 字母数字序列整体转小写后成 token。
+    - 长度为 1 的 CJK 片段（如 `C盘` 中的 `盘`、`第2版` 中的 `版`）保留为单字 token；
+    - 复合标识符（如 `ADR-03`、`FACT-01`、`memory_write`、`PROJ-09`）整体转小写作为 token，
+      同时保留长度 >= 2 且含字母的子词（不拆出孤立数字如 `"03"`）；
+    - 普通单字符 ASCII（如 `a`、`1`、`i`）过滤以减少噪声召回。
     """
     tokens: list[str] = []
+    prev_single_ascii_end = -1
     for match in _TOKEN_RUN_RE.finditer(text):
         run = match.group(0)
         first = run[0]
         if first.isascii():
-            tokens.append(run.lower())
+            lower = run.lower()
+            if "-" in lower or "_" in lower or "." in lower:
+                tokens.append(lower)
+                for part in _COMPOUND_SEP_RE.split(lower):
+                    if len(part) >= 2 and any(ch.isalpha() for ch in part) and part != lower:
+                        tokens.append(part)
+                prev_single_ascii_end = -1
+            elif len(lower) >= 2:
+                tokens.append(lower)
+                prev_single_ascii_end = -1
+            else:
+                prev_single_ascii_end = match.end()
         elif len(run) == 1:
             tokens.append(run)
+            prev_single_ascii_end = -1
         else:
+            if match.start() == prev_single_ascii_end:
+                # 紧贴单字符 ASCII 的首汉字（如 "C盘空间不足" 的 "盘"、"第2版发布" 的 "版"）保留单字索引
+                tokens.append(run[0])
             for i in range(len(run) - 1):
                 tokens.append(run[i : i + 2])
+            prev_single_ascii_end = -1
     return tokens
 
 

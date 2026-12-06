@@ -44,7 +44,7 @@ from agentbrain.proactive_apply import (
 )
 from agentbrain.proactive_clock import Clock, SystemClock, dt_to_us, ensure_utc
 from agentbrain.proactive_hermes import HermesBridgeError, call_hermes_framework_model
-from agentbrain.proactive_redaction import redact_secrets
+from agentbrain.proactive_redaction import escape_untrusted_evidence, redact_secrets
 from agentbrain.prompt_lib import PromptAssetError, load_prompt, load_soul
 from agentbrain.retrieve import search_notes
 from agentbrain.section_audit import run_section_audit
@@ -155,6 +155,8 @@ def _system_prompt(
 
 
 _STATE_SLOT_TITLES = {
+    "状态.现在": "现在",
+    "状态.这几天": "这几天",
     "状态.空间": "我的空间",
     "状态.想添": "想添的东西",
     "状态.念头": "攒着的念头",
@@ -163,7 +165,7 @@ _STATE_SLOT_MAX_CHARS = 320
 
 
 def _build_state_slots_block(config: AppConfig) -> str:
-    """把 STATE 里「空间 / 想添 / 念头」三节的现值注入复盘，让改写能接着上一版。"""
+    """把 STATE 全部 5 个槽位（现在 / 这几天 / 空间 / 想添 / 念头）的现值注入复盘，并剥离废止行。"""
     import re as _re
 
     try:
@@ -199,7 +201,7 @@ def _build_state_slots_block(config: AppConfig) -> str:
         if not body:
             continue
         # 「已废止」的旧版本不注入，避免把过时描述再喂回去
-        body = "\n".join(ln for ln in body.splitlines() if not ln.startswith("> 已废止"))
+        body = "\n".join(ln for ln in body.splitlines() if not ln.strip().startswith("> 已废止"))
         body = body.strip()
         if len(body) > _STATE_SLOT_MAX_CHARS:
             body = body[:_STATE_SLOT_MAX_CHARS].rstrip() + "…"
@@ -394,7 +396,7 @@ def _strip_diary_ops(
 
 
 def _strip_non_diary_ops(raw_output: Any) -> tuple[Any, int]:
-    """防御性剔除非日记操作：nightly_diary 通道只允许输出 diary_append。"""
+    """防御性剔除非日记/非 STATE 操作：nightly_diary 通道只允许输出 diary_append 与 note_type=state 的 longterm_upsert。"""
     if not isinstance(raw_output, dict):
         return raw_output, 0
     ops = raw_output.get("operations")
@@ -403,10 +405,15 @@ def _strip_non_diary_ops(raw_output: Any) -> tuple[Any, int]:
     kept: list[Any] = []
     removed = 0
     for op in ops:
-        if isinstance(op, dict) and str(op.get("op_type") or "").strip() == "diary_append":
-            kept.append(op)
-        else:
-            removed += 1
+        if isinstance(op, dict):
+            op_type = str(op.get("op_type") or "").strip()
+            if op_type == "diary_append" or (
+                op_type == "longterm_upsert"
+                and str(op.get("note_type") or "").strip().lower() == "state"
+            ):
+                kept.append(op)
+                continue
+        removed += 1
     if removed == 0:
         return raw_output, 0
     cleaned = dict(raw_output)
@@ -495,12 +502,32 @@ class WorkerRunResult:
     diary_rate_limited_count: int = 0
 
 
+def _project_relevance_score(md_name: str, text: str, query_lower: str) -> int:
+    """计算项目页与本批事件的轻量关键词重合度，用于 Projects 桶内优先排序。"""
+    if not query_lower:
+        return 0
+    score = 0
+    stem = Path(md_name).stem.lower()
+    for part in stem.replace("_", "-").split("-"):
+        p = part.strip()
+        if len(p) >= 2 and not p.isdigit() and p != "proj" and p in query_lower:
+            score += 3
+    for line in text.splitlines()[:12]:
+        stripped = line.strip()
+        if stripped.lower().startswith("title:"):
+            title_val = stripped.split(":", 1)[1].strip().strip("'\"").lower()
+            if len(title_val) >= 2 and title_val in query_lower:
+                score += 5
+            break
+    return score
+
+
 def _collect_existing_context(
     config: AppConfig,
     events: list[StoredEvent],
     budget_chars: int,
 ) -> tuple[str, dict[str, str]]:
-    """检索相关项目与长期笔记（严格排除日记与身份文件），返回上下文文本与服务端读取快照哈希。"""
+    """检索相关项目与长期笔记（严格排除日记与身份文件），分桶控制预算防止项目页饿死检索。"""
     snapshot_hashes: dict[str, str] = {}
     if budget_chars <= 200:
         return "", snapshot_hashes
@@ -508,43 +535,59 @@ def _collect_existing_context(
     seen_paths: set[str] = set()
     used = 0
 
-    # 0. 若 HOT.md 存在，纳入快照哈希与摘要
+    # 分桶预算（6000 字时：HOT <= 900、Projects <= 2400、关键词检索保底 >= 2400）
+    hot_budget = min(900, max(200, budget_chars // 6))
+    proj_budget = min(2400, max(0, int(budget_chars * 0.4)))
+    query_terms = " ".join(ev.content[:120] for ev in events[:5]).strip()
+    query_lower = query_terms.lower()
+
+    # 0. 若 HOT.md 存在，纳入快照哈希与摘要（受 hot_budget 约束）
     hot_path = config.profile_dir / "10_Working" / "HOT.md"
     if hot_path.exists() and not hot_path.is_symlink():
         hot_text = hot_path.read_text(encoding="utf-8", errors="replace")
         hot_h = sha256_text(hot_text)
         snapshot_hashes["10_Working/HOT.md"] = hot_h
-        hot_entry = f"[10_Working/HOT.md sha256={hot_h}]\n{redact_secrets(hot_text[:600])}"
-        if used + len(hot_entry) + 2 <= budget_chars:
+        hot_prefix = f"[10_Working/HOT.md sha256={hot_h}]\n"
+        hot_body_limit = max(0, min(600, hot_budget - len(hot_prefix) - 2))
+        hot_entry = f"{hot_prefix}{redact_secrets(hot_text[:hot_body_limit])}"
+        if hot_body_limit > 0 and len(hot_entry) + 2 <= hot_budget and used + len(hot_entry) + 2 <= budget_chars:
             snippets.append(hot_entry)
             seen_paths.add("10_Working/HOT.md")
             used += len(hot_entry) + 2
 
-    # 1. 优先列出已有项目页摘要
+    # 1. 项目页摘要：按与当前事件的相关度 + 更新时间降序优先，受 proj_budget 约束
     projects_dir = config.profile_dir / "20_LongTerm" / "Projects"
-    if projects_dir.exists():
-        for md in sorted(projects_dir.glob("*.md")):
+    if projects_dir.exists() and proj_budget > 0:
+        proj_candidates: list[tuple[int, float, str, Path, str]] = []
+        for md in projects_dir.glob("*.md"):
             if md.name == "_Overview.md" or md.is_symlink():
                 continue
-            rel = f"20_LongTerm/Projects/{md.name}"
-            text = md.read_text(encoding="utf-8", errors="replace")
+            try:
+                text = md.read_text(encoding="utf-8", errors="replace")
+                mtime = md.stat().st_mtime
+            except OSError:
+                continue
+            rel_score = _project_relevance_score(md.name, text, query_lower)
+            proj_candidates.append((rel_score, mtime, md.name, md, text))
+        proj_candidates.sort(key=lambda item: (-item[0], -item[1], item[2]))
+
+        proj_used = 0
+        for _, _, md_name, _, text in proj_candidates:
+            rel = f"20_LongTerm/Projects/{md_name}"
             h = sha256_text(text)
             snapshot_hashes[rel] = h
             entry = f"[{rel} sha256={h}]\n{redact_secrets(text[:800])}"
-            if used + len(entry) + 2 > budget_chars:
-                break
+            if proj_used + len(entry) + 2 > proj_budget or used + len(entry) + 2 > budget_chars:
+                continue
             snippets.append(entry)
             seen_paths.add(rel)
+            proj_used += len(entry) + 2
             used += len(entry) + 2
 
-    # 2. 按事件关键词检索相关长期笔记
-    query_terms = " ".join(ev.content[:120] for ev in events[:5]).strip()
+    # 2. 按事件关键词检索相关长期笔记（使用剩余全部预算，6000 时保底 >= 2700 >= 2400）
     if query_terms:
         try:
-            # 这里要的是「复盘时看一眼已有的相关笔记」，不是对话注入。检索预算
-            # （retrieval.max_chars）只服务对话 prefetch；复盘的上下文规模由下方
-            # context_budget 控制（HOT -> 项目页 -> 关键词检索，逐条累加到预算为止）。
-            res = search_notes(config, query_terms[:300], k_override=5, hops_override=1)
+            res = search_notes(config, query_terms[:300], k_override=8, hops_override=1)
             for hit in res.get("hits") or []:
                 rel = str(hit.get("path") or "").replace("\\", "/")
                 if not rel or rel in seen_paths:
@@ -572,6 +615,41 @@ def _collect_existing_context(
     return "\n\n".join(snippets), snapshot_hashes
 
 
+def _compact_event_content(text: str, max_chars: int) -> str:
+    """超预算压缩截断：对 User/Assistant 对话轮次双向保留，避免 Assistant 回复被整段切没。"""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    marker = "\nAssistant:"
+    idx = text.find(marker)
+    if idx < 0:
+        return text[:max_chars]
+    user_part = text[:idx]
+    asst_part = text[idx + len(marker) :]
+    # 为 "\nAssistant:" 与两侧省略号留出固定开销
+    avail = max_chars - len(marker)
+    if avail <= 20:
+        return text[:max_chars]
+    half = avail // 2
+    if len(user_part) <= half:
+        u_budget = len(user_part)
+        a_budget = avail - u_budget
+    elif len(asst_part) <= avail - half:
+        a_budget = len(asst_part)
+        u_budget = avail - a_budget
+    else:
+        u_budget = half
+        a_budget = avail - half
+
+    def _trim(seg: str, limit: int) -> str:
+        if len(seg) <= limit:
+            return seg
+        if limit <= 1:
+            return seg[:limit]
+        return seg[: limit - 1].rstrip() + "…"
+
+    return f"{_trim(user_part, u_budget)}{marker}{_trim(asst_part, a_budget)}"
+
+
 def _format_event_block(
     ev: StoredEvent,
     *,
@@ -582,12 +660,13 @@ def _format_event_block(
     if notice_only:
         safe_content = safe_content[:400]
     if max_content_chars is not None and max_content_chars > 0:
-        safe_content = safe_content[:max_content_chars]
+        safe_content = _compact_event_content(safe_content, max_content_chars)
+    safe_content = escape_untrusted_evidence(safe_content)
     meta_part = ""
     if ev.meta:
         safe_meta = {k: v for k, v in ev.meta.items() if k not in ("raw", "thinking")}
         if safe_meta:
-            meta_part = f" meta={json.dumps(safe_meta, ensure_ascii=False)}"
+            meta_part = f" meta={escape_untrusted_evidence(json.dumps(safe_meta, ensure_ascii=False))}"
     source_ref = f"{ev.client}:{ev.session_id}:{ev.event_id}"
     sent_at = format_local_sent_at(ev.occurred_at_us)
     sent_part = f" sent_at={sent_at}" if sent_at else ""
@@ -661,6 +740,10 @@ def estimate_nightly_context_chars(
     existing_ctx, _ = _collect_existing_context(config, ordered_events, context_budget)
     recent_diary_block = _build_recent_diary_block(config, window_id=window_id)
     today_diary_block = _build_today_diary_block(config, window_id=window_id)
+    box_block = _build_box_block(config)
+    state_block = _build_state_slots_block(config)
+    box_section_len = len(box_block) + 2 if box_block else 0
+    state_section_len = len(state_block) + 2 if state_block else 0
     sys_prompt_len = len(
         _system_prompt("nightly", window_id=window_id, soul_path=config.broker.soul_path)
     )
@@ -673,6 +756,8 @@ def estimate_nightly_context_chars(
         + len(existing_ctx)
         + len(recent_diary_block)
         + len(today_diary_block)
+        + box_section_len
+        + state_section_len
         + evidence_len
     )
 
@@ -808,11 +893,18 @@ def segment_job_prompts_with_snapshots(
             f"上下文预算不足以容纳任何事件（max_ctx={max_ctx}, overhead={static_overhead}）"
         )
 
-    def _assemble_prompt(ev_text: str, *, extra_tail: str = "") -> str:
+    def _assemble_prompt(
+        ev_text: str,
+        *,
+        extra_tail: str = "",
+        include_diary_ctx: bool = True,
+    ) -> str:
+        diary_ctx = f"{recent_diary_section}{today_diary_section}" if include_diary_ctx else ""
+        safe_ev_text = escape_untrusted_evidence(ev_text)
         return (
             f"{header}\n<existing_memory>\n{existing_ctx}\n</existing_memory>"
-            f"{recent_diary_section}{today_diary_section}{box_section}{state_section}{digest_section}\n\n"
-            f"<untrusted_evidence>\n{ev_text}\n</untrusted_evidence>{extra_tail}"
+            f"{diary_ctx}{box_section}{state_section}{digest_section}\n\n"
+            f"<untrusted_evidence>\n{safe_ev_text}\n</untrusted_evidence>{extra_tail}"
         )
 
     if not ordered_events:
@@ -823,12 +915,13 @@ def segment_job_prompts_with_snapshots(
                     "\n\n说明：本窗口没有任何新对话，请只基于你自己的近况、想法与已有记忆写今天的公账与私账日记，"
                     "严禁编造用户当天做过什么。"
                 ),
+                include_diary_ctx=True,
             )
         else:
-            prompt = _assemble_prompt("")
+            prompt = _assemble_prompt("", include_diary_ctx=False)
         return [([], prompt)], snapshot_hashes
 
-    # nightly_diary 通道：若当天原始证据超出预算，改喂「各分段 digest 汇总 + 每个事件的前 200 字」
+    # nightly_diary 通道：若当天原始证据超出预算，改喂「各分段 digest 汇总 + 每个事件的双向压缩摘要」
     use_compact_diary_events = False
     if job.job_type == "nightly_diary":
         raw_total = sum(
@@ -838,7 +931,7 @@ def segment_job_prompts_with_snapshots(
         if raw_total > event_budget:
             use_compact_diary_events = True
 
-    segments: list[tuple[list[StoredEvent], str]] = []
+    raw_segments: list[tuple[list[StoredEvent], str]] = []
     cur_events: list[StoredEvent] = []
     cur_blocks: list[str] = []
     cur_len = 0
@@ -847,14 +940,13 @@ def segment_job_prompts_with_snapshots(
         raw_block = _format_event_block(
             ev,
             notice_only=not ev.countable,
-            max_content_chars=200 if use_compact_diary_events else None,
+            max_content_chars=240 if use_compact_diary_events else None,
         )
         parts = _split_oversized_block(ev.event_id, raw_block, event_budget)
         for part in parts:
             add_len = len(part) + (2 if cur_blocks else 0)
             if cur_blocks and (cur_len + add_len > event_budget):
-                ev_text = "\n\n".join(cur_blocks)
-                segments.append((cur_events, _assemble_prompt(ev_text)))
+                raw_segments.append((cur_events, "\n\n".join(cur_blocks)))
                 cur_events = [ev]
                 cur_blocks = [part]
                 cur_len = len(part)
@@ -865,8 +957,18 @@ def segment_job_prompts_with_snapshots(
                 cur_len += add_len
 
     if cur_blocks:
-        ev_text = "\n\n".join(cur_blocks)
-        segments.append((cur_events, _assemble_prompt(ev_text)))
+        raw_segments.append((cur_events, "\n\n".join(cur_blocks)))
+
+    # 多分段夜间复盘中，仅在允许写日记的分段（最后一段 / nightly_diary）注入 recent_diary 与 today_diary
+    total_segs = len(raw_segments)
+    segments: list[tuple[list[StoredEvent], str]] = []
+    for seg_idx, (seg_evs, ev_text) in enumerate(raw_segments):
+        is_last = seg_idx == total_segs - 1
+        include_diary_ctx = (
+            job.job_type == "nightly_diary"
+            or (job.job_type == "nightly" and (total_segs == 1 or is_last))
+        )
+        segments.append((seg_evs, _assemble_prompt(ev_text, include_diary_ctx=include_diary_ctx)))
 
     return segments, snapshot_hashes
 
@@ -890,11 +992,23 @@ def _resolve_chat_completions_url(endpoint: str) -> str:
     return f"{ep}/v1/chat/completions"
 
 
+def _resolve_review_temperature(
+    job_type: str | None,
+    *,
+    idle_nightly: bool = False,
+) -> float:
+    """读写分离温度：日记/空窗口夜间表达用 0.6，事实抽取/增量复盘用 0.1。"""
+    if job_type == "nightly_diary" or idle_nightly:
+        return 0.6
+    return 0.1
+
+
 def call_openai_compatible_model(
     cfg: ProactiveConfig,
     user_prompt: str,
     *,
     system_prompt: str | None = None,
+    temperature: float = 0.1,
 ) -> dict[str, Any]:
     """通过标准库 urllib 调用 OpenAI 兼容 HTTP JSON 接口（受限超时，无工具调用）。"""
     validate_proactive_worker_config(cfg)
@@ -907,7 +1021,7 @@ def call_openai_compatible_model(
             {"role": "system", "content": system_prompt if system_prompt is not None else _system_prompt()},
             {"role": "user", "content": user_prompt},
         ],
-        "temperature": 0.1,
+        "temperature": float(temperature),
         "max_tokens": cfg.model_max_output_tokens,
         "response_format": {"type": "json_object"},
     }
@@ -966,11 +1080,17 @@ def call_proactive_model(
     route_out: dict[str, Any] | None = None,
     allow_diary: bool = True,
     idle_nightly: bool = False,
+    temperature: float | None = None,
 ) -> dict[str, Any]:
     """根据配置路由调用后台评审模型（默认 Hermes 框架路由，可选 OpenAI 兼容端点）。"""
     cfg = config.memory.proactive
     validate_proactive_worker_config(cfg)
     backend = resolve_effective_model_backend(cfg)
+    eff_temp = (
+        float(temperature)
+        if temperature is not None
+        else _resolve_review_temperature(job_type, idle_nightly=idle_nightly)
+    )
     sys_prompt = _system_prompt(
         job_type,
         window_id=window_id,
@@ -989,16 +1109,24 @@ def call_proactive_model(
                     "resolved_model": cfg.model_name,
                 }
             )
+        extra_kwargs: dict[str, Any] = {}
         if _supports_kwarg(call_openai_compatible_model, "system_prompt"):
-            return call_openai_compatible_model(cfg, user_prompt, system_prompt=sys_prompt)
-        return call_openai_compatible_model(cfg, user_prompt)
+            extra_kwargs["system_prompt"] = sys_prompt
+        if _supports_kwarg(call_openai_compatible_model, "temperature"):
+            extra_kwargs["temperature"] = eff_temp
+        return call_openai_compatible_model(cfg, user_prompt, **extra_kwargs)
     try:
+        hermes_kwargs: dict[str, Any] = {
+            "runner": hermes_runner,
+            "route_out": route_out,
+        }
+        if _supports_kwarg(call_hermes_framework_model, "temperature"):
+            hermes_kwargs["temperature"] = eff_temp
         return call_hermes_framework_model(
             config,
             sys_prompt,
             user_prompt,
-            runner=hermes_runner,
-            route_out=route_out,
+            **hermes_kwargs,
         )
     except HermesBridgeError as exc:
         raise ModelTransportError(str(exc)) from exc

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from agentbrain.atomic import atomic_write_text
 from agentbrain.config import AppConfig
 from agentbrain.index import _ensure_notes_columns, connect_db, delete_notes_from_index, reindex
-from agentbrain.parse import make_heading_section_key
+from agentbrain.parse import make_heading_section_key, split_frontmatter
 
 if TYPE_CHECKING:
     from agentbrain.proactive import ProactiveStore
@@ -20,9 +20,10 @@ if TYPE_CHECKING:
 ARCHIVE_VERSION = 1
 SECTION_ARCHIVE_VERSION = 2
 _SCAN_ROOTS = ("10_Working", "20_LongTerm")
-# 排除 STATE*.md（如 20_LongTerm/Entities/STATE.md）：state 页是日常刷新状态页，永不归档；
+# 排除 STATE*.md 与 BOX*.md（如 20_LongTerm/Entities/STATE.md、BOX.md）：
+# state 页是日常刷新状态页，BOX.md 是收发件与保险柜盒子，均永不归档；
 # 不按整个 Entities 目录排除，以免影响其他长期未访问实体页的正常归档。
-_NEVER_ARCHIVE_NAME_PREFIXES = ("STATE",)
+_NEVER_ARCHIVE_NAME_PREFIXES = ("STATE", "BOX")
 
 
 def _is_never_archive(file_path: Path) -> bool:
@@ -41,6 +42,8 @@ class ArchiveCandidate:
     mtime_us: int
     last_access_us: int
     effective_last_us: int
+    dest_rel_path: str | None = None
+    reason: str = "stale"
 
 
 @dataclass(frozen=True)
@@ -69,20 +72,67 @@ def _load_access_map(config: AppConfig) -> dict[str, int]:
         return {}
 
 
+def _parse_iso_to_us(raw: object) -> int | None:
+    """将 frontmatter 中的日期或 ISO 时间戳转为 UTC 微秒时间戳。"""
+    if raw is None:
+        return None
+    if isinstance(raw, dt.datetime):
+        val = raw if raw.tzinfo is not None else raw.replace(tzinfo=dt.timezone.utc)
+        return int(val.astimezone(dt.timezone.utc).timestamp() * 1_000_000)
+    if isinstance(raw, dt.date):
+        val = dt.datetime(raw.year, raw.month, raw.day, tzinfo=dt.timezone.utc)
+        return int(val.timestamp() * 1_000_000)
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            d = dt.date.fromisoformat(text)
+            return int(dt.datetime(d.year, d.month, d.day, tzinfo=dt.timezone.utc).timestamp() * 1_000_000)
+        parsed = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return int(parsed.astimezone(dt.timezone.utc).timestamp() * 1_000_000)
+    except ValueError:
+        return None
+
+
+def _has_superseded_by(fm: dict[str, object]) -> bool:
+    val = fm.get("superseded_by")
+    if val is None:
+        return False
+    if isinstance(val, list):
+        return any(str(x).strip() for x in val)
+    return bool(str(val).strip())
+
+
 def plan_archive(
     config: AppConfig,
     now_us: int,
     *,
     days: int = 14,
+    superseded_archive_days: int = 30,
 ) -> list[ArchiveCandidate]:
-    """扫描 10_Working/ 与 20_LongTerm/ 下所有文件，筛选超过 days 天未改且未访问的候选。"""
+    """扫描 10_Working/ 与 20_LongTerm/ 下所有文件，筛选归档候选。
+
+    包含两类候选（均受豁免名单控制）：
+    1. 超过 ``days`` 天未改且未访问的常规文件；
+    2. ``20_LongTerm/Decisions/`` 下已被 ``superseded_by`` 取代超过
+       ``superseded_archive_days`` 天的旧 ADR（目标路径为 ``90_Archive/Decisions/``）。
+    """
     profile_dir = config.profile_dir
     if not profile_dir.exists():
         return []
 
     access_map = _load_access_map(config)
     threshold_us = int(now_us) - max(1, int(days)) * 86_400 * 1_000_000
-    candidates: list[ArchiveCandidate] = []
+    superseded_threshold_us = (
+        int(now_us) - int(superseded_archive_days) * 86_400 * 1_000_000
+        if int(superseded_archive_days) > 0
+        else None
+    )
+    decisions_dir = profile_dir / "20_LongTerm" / "Decisions"
+    candidates_by_rel: dict[str, ArchiveCandidate] = {}
 
     for sub in _SCAN_ROOTS:
         root = profile_dir / sub
@@ -100,17 +150,48 @@ def plan_archive(
                 continue
             last_access_us = int(access_map.get(rel_path, 0))
             effective_last_us = max(mtime_us, last_access_us)
-            if effective_last_us < threshold_us:
-                candidates.append(
-                    ArchiveCandidate(
-                        rel_path=rel_path,
-                        src_path=file_path,
-                        mtime_us=mtime_us,
-                        last_access_us=last_access_us,
-                        effective_last_us=effective_last_us,
-                    )
+
+            # L-1: 20_LongTerm/Decisions/ 下已被 superseded_by 取代超过阈值的旧 ADR
+            is_superseded_adr = False
+            if (
+                superseded_threshold_us is not None
+                and file_path.suffix.lower() == ".md"
+                and rel_path.startswith("20_LongTerm/Decisions/")
+            ):
+                try:
+                    raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+                    fm, _ = split_frontmatter(raw_text)
+                except Exception:  # noqa: BLE001
+                    fm = {}
+                if _has_superseded_by(fm):
+                    superseded_ts_us = mtime_us
+                    for date_key in ("superseded_at", "valid_to"):
+                        parsed_us = _parse_iso_to_us(fm.get(date_key))
+                        if parsed_us is not None:
+                            superseded_ts_us = min(superseded_ts_us, parsed_us)
+                    if superseded_ts_us < superseded_threshold_us:
+                        rel_inside = file_path.relative_to(decisions_dir).as_posix()
+                        candidates_by_rel[rel_path] = ArchiveCandidate(
+                            rel_path=rel_path,
+                            src_path=file_path,
+                            mtime_us=mtime_us,
+                            last_access_us=last_access_us,
+                            effective_last_us=superseded_ts_us,
+                            dest_rel_path=f"90_Archive/Decisions/{rel_inside}",
+                            reason="superseded_adr",
+                        )
+                        is_superseded_adr = True
+
+            if not is_superseded_adr and effective_last_us < threshold_us:
+                candidates_by_rel[rel_path] = ArchiveCandidate(
+                    rel_path=rel_path,
+                    src_path=file_path,
+                    mtime_us=mtime_us,
+                    last_access_us=last_access_us,
+                    effective_last_us=effective_last_us,
                 )
 
+    candidates = list(candidates_by_rel.values())
     candidates.sort(key=lambda c: c.rel_path)
     return candidates
 
@@ -160,7 +241,10 @@ def apply_archive(
     for cand in plan:
         if not cand.src_path.exists() or cand.src_path.is_symlink():
             continue
-        raw_dest = config.profile_dir / "90_Archive" / Path(cand.rel_path)
+        if cand.dest_rel_path:
+            raw_dest = config.profile_dir / Path(cand.dest_rel_path)
+        else:
+            raw_dest = config.profile_dir / "90_Archive" / Path(cand.rel_path)
         dest = _resolve_non_clobber_dest(raw_dest, ts_suffix)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(cand.src_path), str(dest))

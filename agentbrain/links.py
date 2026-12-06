@@ -10,7 +10,7 @@ from typing import Any
 
 import yaml
 
-from agentbrain.atomic import atomic_write_text
+from agentbrain.atomic import _replace_with_retry, _unlink_with_retry, atomic_write_text
 from agentbrain.parse import extract_links, split_frontmatter
 
 # 20_LongTerm/ 命名契约（硬参数）：
@@ -517,6 +517,7 @@ def rename_note(
     new_title: str,
     *,
     dry_run: bool = False,
+    auto_reindex: bool = True,
 ) -> dict[str, Any]:
     """把一篇笔记改名并级联更新全库引用。
 
@@ -638,20 +639,27 @@ def rename_note(
     target_needs_write = file_renamed or fm_changed
     no_op = (not target_needs_write) and (not link_updates)
 
+    reindexed = False
     if not dry_run and not no_op:
         if target_needs_write:
             final_text = _render_note_with_frontmatter(updated_fm, self_body)
             if case_only_rename:
-                old_path.rename(new_path)
+                _replace_with_retry(old_path, new_path)
                 atomic_write_text(new_path, final_text)
             elif file_renamed:
                 atomic_write_text(new_path, final_text)
-                old_path.unlink()
+                _unlink_with_retry(old_path)
             else:
                 atomic_write_text(old_path, final_text)
 
         for path_to_write, new_content in pending_writes:
             atomic_write_text(path_to_write, new_content)
+
+        if auto_reindex and hasattr(config, "broker") and hasattr(config, "memory"):
+            from agentbrain.index import reindex
+
+            reindex(config)
+            reindexed = True
 
     return {
         "dry_run": bool(dry_run),
@@ -665,6 +673,7 @@ def rename_note(
         "aliases": new_aliases,
         "file_renamed": file_renamed,
         "link_updates": link_updates,
+        "reindexed": reindexed,
     }
 
 

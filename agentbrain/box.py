@@ -19,6 +19,7 @@ from pathlib import Path
 BOX_REL = "20_LongTerm/Entities/BOX.md"
 SECTIONS = ("收件", "发件", "保险柜")
 _HEADING_RE = re.compile(r"^###\s+(收件|发件|保险柜)\s*$")
+_VAULT_HEADING_RE = re.compile(r"^\s*#{2,6}\s*保险柜\s*$")
 _ITEM_RE = re.compile(r"^(?P<indent>\s*)[-*]\s+(?P<box>\[[ xX]\])?\s*(?P<rest>.*)$")
 _DATE_RE = re.compile(r"^(?P<date>\d{4}-\d{2}-\d{2})[\s—–\-:：]*\s*(?P<body>.*)$")
 DEFAULT_BOX_TEXT = """# BOX
@@ -49,6 +50,24 @@ class BoxItem:
 
 def box_path(profile_dir: Path) -> Path:
     return Path(profile_dir) / BOX_REL
+
+
+def strip_box_vault_section(raw_text: str) -> str:
+    """物理切掉 BOX.md 中「保险柜」标题行（兼容 ##/### 及前后空格）及其后的全部内容。
+
+    只保留收件/发件及前面的 frontmatter 与正文，确保保险柜内容绝不经由任何读接口泄露。
+    """
+    if not raw_text:
+        return ""
+    kept: list[str] = []
+    for line in raw_text.splitlines(keepends=True):
+        if _VAULT_HEADING_RE.match(line.rstrip("\r\n")):
+            break
+        kept.append(line)
+    if not kept:
+        return ""
+    stripped = "".join(kept).rstrip()
+    return (stripped + "\n") if stripped else ""
 
 
 def _parse_item(line: str, section: str, line_no: int) -> BoxItem | None:

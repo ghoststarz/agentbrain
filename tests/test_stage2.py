@@ -369,6 +369,7 @@ def test_mcp_server_registers_all_tools_with_annotations(stage2_env: tuple[AppCo
         "handoff_upsert",
         "diary_append",
         "diary_read",
+        "diary_search",
         "memory_status",
     }
     assert expected == names

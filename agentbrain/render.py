@@ -68,6 +68,15 @@ _TARGET_FRAMES = {
     "hermes": "Hermes Agent",
 }
 
+_TARGET_SHORT_NAMES = {
+    "antigravity": "Antigravity",
+    "codex": "Codex",
+    "hermes": "Hermes Agent",
+}
+
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_DEPRECATED_LINE_RE = re.compile(r"(?m)^\s*>\s*已废止[^\n]*\n?")
+
 
 def _identity_intro(markdown: str, target: str) -> str:
     """取 SOUL 开头的自我陈述段落（`# SOUL` 之后、第一个 `##` 之前），换掉框架名。
@@ -84,10 +93,16 @@ def _identity_intro(markdown: str, target: str) -> str:
     if not block:
         return ""
     frame = _TARGET_FRAMES.get(target, target)
-    # 「运行于 Hermes Agent框架」这类句子换了端就是错的，必须改写而不是照抄
+    short_frame = _TARGET_SHORT_NAMES.get(target, frame)
+    # 「运行于 Hermes Agent框架」与「存在于Hermes Agent上」换了端就是错的，必须改写而不是照抄
     block = re.sub(
         r"运行于\s*[^，。,.\n]{0,24}框架",
         f"运行于 {frame} ",
+        block,
+    )
+    block = re.sub(
+        r"存在于\s*[^，。,.\n]{0,24}?(?:Hermes(?:\s*Agent)?|Antigravity(?:\s*CLI)?|Codex(?:\s*CLI)?|Agent|CLI|框架)\s*上",
+        f"存在于{short_frame}上",
         block,
     )
     block = re.sub(r"你是用户日常使用的主agent", "你是用户日常使用的主 agent", block)
@@ -187,6 +202,42 @@ def read_hot_memory(config: AppConfig, max_chars: int | None = None) -> str:
     return _truncate_text(body, limit)
 
 
+def read_state_excerpt(config: AppConfig, max_chars: int = 200) -> str:
+    """从 20_LongTerm/Entities/STATE.md 提取「现在」与「念头」有效正文（<=max_chars）。
+
+    剥离 frontmatter、HTML 注释与 `> 已废止` 行；文件缺失或无有效正文时返回空串。
+    """
+    if max_chars <= 0:
+        return ""
+    state_path = config.profile_dir / "20_LongTerm" / "Entities" / "STATE.md"
+    if not state_path.exists() or not state_path.is_file():
+        return ""
+    try:
+        raw = state_path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+    body = _FRONTMATTER_RE.sub("", raw, count=1)
+    body = _HTML_COMMENT_RE.sub("", body)
+    body = _DEPRECATED_LINE_RE.sub("", body)
+
+    sections: list[str] = []
+    for pat in (r"^###\s*现在\b", r"^###\s*念头\b"):
+        sec = _extract_section(body, pat)
+        if not sec:
+            continue
+        # 若小节下除标题外已无有效内容则跳过
+        content_lines = [ln for ln in sec.splitlines()[1:] if ln.strip()]
+        if content_lines:
+            sections.append(sec.strip())
+
+    if not sections:
+        return ""
+
+    combined = re.sub(r"\n{3,}", "\n\n", "\n\n".join(sections)).strip()
+    return _truncate_on_sentence(combined, max_chars)
+
+
 def render_boot(config: AppConfig, target: str = "codex") -> dict[str, Any]:
     """按 target 预算渲染纯文本启动块；绝不包含 30_Diary 内容。"""
     clean_target = str(target or "codex").strip().lower()
@@ -208,6 +259,12 @@ def render_boot(config: AppConfig, target: str = "codex") -> dict[str, Any]:
         soul_text = build_identity_block(config.broker.soul_path, target=clean_target, max_chars=soul_budget)
     hot_text = read_hot_memory(config, max_chars=min(1500, config.memory.hot_max_chars))
 
+    # 为 antigravity 及预算充足的非 hermes 目标注入轻量「## 此刻」区块
+    state_text = ""
+    if clean_target != "hermes" and budget >= 800:
+        state_budget = int(inject_cfg.get("state_chars", 200))
+        state_text = read_state_excerpt(config, max_chars=state_budget)
+
     open_tasks = list_open_handoffs(config, limit=3)
     if open_tasks:
         handoff_lines = []
@@ -220,37 +277,61 @@ def render_boot(config: AppConfig, target: str = "codex") -> dict[str, Any]:
     else:
         handoff_text = "(无未关闭接力任务)"
 
-    def _assemble(s_txt: str, h_txt: str, t_txt: str) -> str:
+    handoff_inline = ""
+
+    def _assemble(s_txt: str, st_txt: str, h_txt: str, t_txt: str, t_inline: str = "") -> str:
         parts = [header]
         parts.append(f"## 身份\n{s_txt}")
+        if st_txt:
+            parts.append(f"## 此刻\n{st_txt}")
         parts.append(f"## 热记忆\n{h_txt}")
-        parts.append(f"## 待续\n{t_txt}")
+        if t_txt:
+            parts.append(f"## 待续\n{t_txt}")
+        elif t_inline:
+            parts.append(t_inline)
         return "\n".join(parts)
 
-    rendered = _assemble(soul_text, hot_text, handoff_text)
+    rendered = _assemble(soul_text, state_text, hot_text, handoff_text, handoff_inline)
     truncated = False
 
-    # 超预算按优先级截断：先缩 待续，再缩 身份，最后缩 热记忆（HOT 优先级最高）
+    # 超预算按优先级截断：先缩 待续，再压/省 此刻，再缩 身份，最后缩 热记忆（HOT 优先级最高）
     if len(rendered) > budget:
         truncated = True
         excess = len(rendered) - budget
-        if len(handoff_text) > 16:
-            new_len = max(16, len(handoff_text) - excess)
-            handoff_text = _truncate_text(handoff_text, new_len)
-            rendered = _assemble(soul_text, hot_text, handoff_text)
+        target_handoff_len = len(handoff_text) - excess
+        if target_handoff_len >= 40:
+            handoff_text = _truncate_text(handoff_text, target_handoff_len)
+        else:
+            # 紧凑预算下不再输出无意义的 16 字残片与空壳标题，改为极简一行摘要或整块省略
+            handoff_text = ""
+            if open_tasks:
+                handoff_inline = f"待续: {len(open_tasks)} 项"
+        rendered = _assemble(soul_text, state_text, hot_text, handoff_text, handoff_inline)
+
+    if len(rendered) > budget and state_text:
+        excess = len(rendered) - budget
+        if len(state_text) - excess < 24:
+            state_text = ""
+        else:
+            state_text = _truncate_on_sentence(state_text, len(state_text) - excess)
+        rendered = _assemble(soul_text, state_text, hot_text, handoff_text, handoff_inline)
 
     if len(rendered) > budget:
         excess = len(rendered) - budget
         if len(soul_text) > 16:
             new_len = max(16, len(soul_text) - excess)
             soul_text = _truncate_text(soul_text, new_len)
-            rendered = _assemble(soul_text, hot_text, handoff_text)
+            rendered = _assemble(soul_text, state_text, hot_text, handoff_text, handoff_inline)
+
+    if len(rendered) > budget and handoff_inline:
+        handoff_inline = ""
+        rendered = _assemble(soul_text, state_text, hot_text, handoff_text, handoff_inline)
 
     if len(rendered) > budget:
-        overhead = len(_assemble("", "", "")) + len(soul_text) + len(handoff_text)
+        overhead = len(_assemble(soul_text, state_text, "", handoff_text, handoff_inline))
         avail_hot = max(0, budget - overhead)
         hot_text = _truncate_text(hot_text, avail_hot)
-        rendered = _assemble(soul_text, hot_text, handoff_text)
+        rendered = _assemble(soul_text, state_text, hot_text, handoff_text, handoff_inline)
 
     if len(rendered) > budget:
         rendered = _truncate_text(rendered, budget)
@@ -288,7 +369,7 @@ def render_delta(
                 SELECT path, title, type, updated
                 FROM notes
                 WHERE path NOT LIKE '30_Diary/%'
-                ORDER BY indexed_at DESC, id DESC
+                ORDER BY mtime DESC, id DESC
                 LIMIT 5
                 """
             ).fetchall()

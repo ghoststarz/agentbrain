@@ -34,6 +34,32 @@ _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "[REDACTED_SLACK_TOKEN]",
     ),
     (
+        re.compile(r"AIza[0-9A-Za-z\-_]{30,}"),
+        "[REDACTED_GOOGLE_API_KEY]",
+    ),
+    (
+        re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+        "[REDACTED_JWT]",
+    ),
+    (
+        re.compile(r"((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://)[^:\s]+:[^@\s]+@"),
+        r"\1[REDACTED_CREDENTIALS]@",
+    ),
+    (
+        re.compile(r"(?i)\bCookie\s*:\s*[^\r\n]{16,}"),
+        "Cookie: [REDACTED_COOKIE]",
+    ),
+    (
+        re.compile(
+            r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"
+        ),
+        "[REDACTED_ID_CARD]",
+    ),
+    (
+        re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),
+        "[REDACTED_PHONE]",
+    ),
+    (
         re.compile(
             r"(?i)\b(api[_-]?key|apikey|secret|password|passwd|access_token|auth_token|token)\b"
             r"(\s*[:=]\s*['\"]?)([^\s'\",;]{8,})(['\"]?)"
@@ -41,6 +67,15 @@ _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\1\2[REDACTED]\4",
     ),
 )
+
+_UNTRUSTED_EVIDENCE_TAG_RE = re.compile(r"<(\s*/?\s*untrusted_evidence\b[^>]*)>", re.IGNORECASE)
+
+
+def escape_untrusted_evidence(text: str) -> str:
+    """转义文本中的 <untrusted_evidence> 与 </untrusted_evidence> 标签，防止闭合逃逸注入。"""
+    if not text:
+        return text
+    return _UNTRUSTED_EVIDENCE_TAG_RE.sub(lambda m: f"&lt;{m.group(1)}&gt;", text)
 
 
 def redact_secrets(text: str) -> str:

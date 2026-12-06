@@ -67,8 +67,8 @@ def test_stop_tokens_filtered_from_query_only() -> None:
         assert stop_tok in CJK_STOP_TOKENS
         assert stop_tok not in ev_toks
         assert f'"{stop_tok}"' not in expr
-    assert ev_toks == ["共享", "享记", "记忆", "忆库", "adr", "03", "结论"]
-    assert expr == '"共享" OR "享记" OR "记忆" OR "忆库" OR "adr" OR "03" OR "结论"'
+    assert ev_toks == ["共享", "享记", "记忆", "忆库", "adr-03", "adr", "结论"]
+    assert expr == '"共享" OR "享记" OR "记忆" OR "忆库" OR "adr-03" OR "adr" OR "结论"'
 
 
 def test_all_stop_tokens_fallback() -> None:

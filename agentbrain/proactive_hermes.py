@@ -198,6 +198,8 @@ def call_hermes_framework_model(
     *,
     runner: Callable[..., dict[str, Any]] | None = None,
     route_out: dict[str, Any] | None = None,
+    temperature: float | None = None,
+    request_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """通过 Hermes 运行时受管解释器与桥接脚本执行结构化 JSON 评审。"""
     cfg = config.memory.proactive
@@ -209,6 +211,11 @@ def call_hermes_framework_model(
     bridge_path = get_hermes_review_bridge_path()
     env = build_hermes_bridge_env(profile, profile_home)
 
+    eff_temp = (
+        float(temperature)
+        if temperature is not None
+        else float((request_overrides or {}).get("temperature", 0.1))
+    )
     request_payload = {
         "hermes_agent_dir": str(hermes_agent_dir),
         "hermes_home": str(profile_home),
@@ -216,7 +223,7 @@ def call_hermes_framework_model(
         "user_prompt": user_prompt,
         "timeout_seconds": float(cfg.model_timeout_seconds),
         "max_output_tokens": int(cfg.model_max_output_tokens),
-        "temperature": 0.1,
+        "temperature": eff_temp,
     }
 
     if runner is not None:

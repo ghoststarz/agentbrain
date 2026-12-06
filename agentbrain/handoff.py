@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from agentbrain.acl import display_client_id
-from agentbrain.atomic import atomic_write_json
+from agentbrain.atomic import atomic_write_json, file_lock
 from agentbrain.config import AppConfig
 
 _CLOSED_STATUSES = frozenset({"closed", "done", "completed", "cancelled", "archived"})
@@ -17,6 +17,16 @@ _CLOSED_STATUSES = frozenset({"closed", "done", "completed", "cancelled", "archi
 def handoff_path(config: AppConfig) -> Path:
     """返回当前 profile 的 handoff.json 路径。"""
     return config.profile_dir / "10_Working" / ".state" / "handoff.json"
+
+
+def _handoff_lock_path(config: AppConfig) -> Path:
+    """返回 handoff 写盘跨进程锁文件路径（优先放在 state_dir/locks/，不污染 Vault）。"""
+    broker = getattr(config, "broker", None)
+    state_dir = getattr(broker, "state_dir", None)
+    if state_dir is not None:
+        profile = str(getattr(getattr(config, "memory", None), "profile", "default") or "default").strip()
+        return Path(state_dir) / "locks" / f"{profile}-handoff.lock"
+    return handoff_path(config).parent / ".handoff.lock"
 
 
 def _normalize_str_list(value: Any) -> list[str]:
@@ -81,22 +91,24 @@ def upsert_handoff(
     clean_status = str(status or "open").strip()
     clean_summary = str(summary or "").strip()
 
-    data = read_handoff(config)
-    now_iso = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    entry = {
-        "task_key": clean_key,
-        "status": clean_status,
-        "summary": clean_summary,
-        "next_steps": _normalize_str_list(next_steps),
-        "touched_files": _normalize_str_list(touched_files),
-        "updated_at": now_iso,
-        "updated_by": display_client_id(updated_by),
-    }
-    data["tasks"][clean_key] = entry
-    atomic_write_json(handoff_path(config), data)
+    with file_lock(_handoff_lock_path(config)):
+        data = read_handoff(config)
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        entry = {
+            "task_key": clean_key,
+            "status": clean_status,
+            "summary": clean_summary,
+            "next_steps": _normalize_str_list(next_steps),
+            "touched_files": _normalize_str_list(touched_files),
+            "updated_at": now_iso,
+            "updated_by": display_client_id(updated_by),
+        }
+        data["tasks"][clean_key] = entry
+        atomic_write_json(handoff_path(config), data)
+        total_tasks = len(data["tasks"])
     return {
         "ok": True,
         "task_key": clean_key,
         "task": entry,
-        "total_tasks": len(data["tasks"]),
+        "total_tasks": total_tasks,
     }

@@ -39,31 +39,72 @@ def _replace_with_retry(src: Path, dst: Path) -> None:
     raise last
 
 
-@contextmanager
-def _lock_file_descriptor(fd: int) -> Iterator[None]:
-    """对已打开的文件描述符加排他锁，并在退出时解锁。"""
-    if os.name == "nt":
-        # Windows msvcrt 对首字节加锁，确保跨进程写入互斥
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+def _unlink_with_retry(path: Path) -> None:
+    """os.unlink，遇到 Windows 文件短暂占用（WinError 5/32、EACCES/EPERM）时指数退避重试。"""
+    last: OSError | None = None
+    for attempt in range(_REPLACE_RETRIES):
         try:
-            yield
-        finally:
+            os.unlink(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if winerror not in (5, 32) and exc.errno not in (13, 1):  # 13=EACCES, 1=EPERM
+                raise
+            last = exc
+            time.sleep(_REPLACE_BACKOFF_SECONDS * (2**attempt))
+    assert last is not None
+    raise last
+
+
+@contextmanager
+def file_lock(
+    lock_path: str | Path,
+    *,
+    timeout: float = 10.0,
+    poll_interval: float = 0.02,
+) -> Iterator[None]:
+    """跨进程共享锁上下文管理器（Windows msvcrt 非阻塞轮询 / Unix flock 非阻塞轮询）。"""
+    lp = Path(lock_path)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    step = max(0.001, float(poll_interval))
+
+    fh = lp.open("a+b")
+    fd = fh.fileno()
+    acquired = False
+    try:
+        while True:
             try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"等待文件锁超时 ({timeout}s): {lp}") from exc
+                time.sleep(min(step, remaining))
+        yield
+    finally:
+        if acquired:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:
                 pass
-    else:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        fh.close()
 
 
 def atomic_write_bytes(path: str | Path, data: bytes) -> Path:
-    """使用同目录临时文件 + 文件锁 + os.replace 原子写入字节内容。"""
+    """使用同目录临时文件 + fsync + os.replace 原子写入字节内容。"""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -75,12 +116,11 @@ def atomic_write_bytes(path: str | Path, data: bytes) -> Path:
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as fh:
-            with _lock_file_descriptor(fh.fileno()):
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         _replace_with_retry(tmp_path, target)
-    except Exception:
+    except BaseException:
         if tmp_path.exists():
             try:
                 tmp_path.unlink()

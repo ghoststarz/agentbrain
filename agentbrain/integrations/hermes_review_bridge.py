@@ -137,6 +137,8 @@ def _strip_code_fence(text: str) -> str:
 def _repair_truncated_json(text: str) -> dict[str, Any]:
     """尽力从被截断的 JSON 中抢救出完整前缀（模型输出超长时常见）。
 
+    使用单遍字符状态机跟踪字符串字面量（含转义）与未闭合括号栈，
+    避免正文中的 `[wander]`、`\"` 或代码括号干扰深度计算。
     只接受"顶层对象已闭合"或"截到最后一个完整成员后补齐括号"的结果；
     任何修补失败都抛 ValueError，让上层明确失败而不是静默写入半截内容。
     """
@@ -151,26 +153,50 @@ def _repair_truncated_json(text: str) -> dict[str, Any]:
             return obj
     except json.JSONDecodeError:
         pass
-    # 2) 逐个裁剪到最后一个候选边界，补齐未闭合的括号
-    for cut in range(len(body), 0, -1):
-        if body[cut - 1] not in "}],\"":
-            continue
-        candidate = body[:cut]
-        depth_sq = candidate.count("[") - candidate.count("]")
-        depth_br = candidate.count("{") - candidate.count("}")
-        in_str = candidate.count('"') % 2 == 1
-        if depth_sq < 0 or depth_br < 0:
-            continue
-        suffix = ""
-        if in_str:
-            suffix += '"'
-        suffix += "]" * depth_sq + "}" * depth_br
-        try:
-            obj = json.loads(candidate + suffix)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            return obj
+    # 2) 单遍字符状态机收集所有合法边界：优先使用完整对象/数组闭合点，其次才回退到逗号/字符串边界
+    in_string = False
+    escape = False
+    stack: list[str] = []
+    complete_candidates: list[tuple[int, str]] = []
+    fallback_candidates: list[tuple[int, str]] = []
+
+    for idx, ch in enumerate(body):
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+                fallback_candidates.append((idx + 1, "".join(reversed(stack))))
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                stack.append("}")
+            elif ch == "[":
+                stack.append("]")
+            elif ch in ("}", "]"):
+                if not stack or stack[-1] != ch:
+                    break
+                stack.pop()
+                complete_candidates.append((idx + 1, "".join(reversed(stack))))
+            elif ch == ",":
+                fallback_candidates.append((idx, "".join(reversed(stack))))
+
+    if not in_string and stack:
+        fallback_candidates.append((len(body), "".join(reversed(stack))))
+
+    for pool in (complete_candidates, fallback_candidates):
+        for cut, suffix in reversed(pool):
+            if cut <= 0:
+                continue
+            try:
+                obj = json.loads(body[:cut] + suffix)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                return obj
     raise ValueError("unrepairable truncated JSON")
 
 

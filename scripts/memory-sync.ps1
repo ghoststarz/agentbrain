@@ -118,7 +118,7 @@ function Write-SevereNotice([string]$text) {
         }
         $json = $entry | ConvertTo-Json -Compress
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        $target = Join-Path (Resolve-StateDir) "notices.jsonl"
+        $target = $noticesFile
         [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target)) | Out-Null
         [System.IO.File]::AppendAllText($target, $json + "`n", $utf8NoBom)
     } catch {
@@ -178,6 +178,46 @@ if (-not $VaultRoot) {
     exit 0
 }
 
+# --- 单实例互斥 + 补跑去抖 ------------------------------------------------
+# Task Scheduler 实测会在整 10 分钟后约 60 秒再补跑一次同一任务：20:30:01 与
+# 20:31:02 各起一个 wscript，父进程都是 svchost.exe，任务 XML 里却只有一个 PT10M
+# 触发器（MultipleInstances=IgnoreNew、RestartCount=0）。
+#
+# 两道闸必须都有，实测缺一不可：
+#   1) 命名 mutex：挡住两个实例真正重叠的情况（进程退出自动释放，不会留死锁）。
+#   2) 时间窗去抖：补跑是**串行**的 —— 相隔 60 秒时前一个实例早已退出，锁是空的，
+#      单靠 mutex 拦不住（实测 20:40:06 与 20:41:06 仍然跑了两轮）。
+$mutexName = "Local\AgentBrainMemorySync"
+$syncMutex = $null
+try {
+    $syncMutex = New-Object System.Threading.Mutex($false, $mutexName)
+    if (-not $syncMutex.WaitOne(0)) {
+        Write-Log "SKIP 另一个同步实例正在运行，本次跳过（防 Task Scheduler 补跑重复）"
+        exit 0
+    }
+} catch {
+    Write-Log "WARN 互斥锁初始化失败，继续执行：$($_.Exception.Message)"
+}
+
+$stampPath = Join-Path $stateDir "memory-sync.last"
+$minGapSeconds = 300
+if (Test-Path $stampPath) {
+    try {
+        $lastStamp = [datetime]::Parse((Get-Content -Path $stampPath -Raw -ErrorAction Stop).Trim())
+        $gapSeconds = ((Get-Date) - $lastStamp).TotalSeconds
+        if ($gapSeconds -ge 0 -and $gapSeconds -lt $minGapSeconds) {
+            Write-Log ("SKIP 距上次同步仅 {0:N0} 秒（<{1}），判定为调度补跑" -f $gapSeconds, $minGapSeconds)
+            exit 0
+        }
+    } catch {
+        # 时间戳损坏就当作没有，正常跑一轮并重写
+    }
+}
+try {
+    New-Item -ItemType Directory -Force -Path (Split-Path $stampPath) | Out-Null
+    (Get-Date).ToString("o") | Set-Content -Path $stampPath -Encoding utf8
+} catch { }
+
 if (-not (Test-Path (Join-Path $VaultRoot ".git"))) {
     Write-Log "SKIP vault 不是 git 仓库：$VaultRoot"
     exit 0
@@ -188,6 +228,7 @@ try {
     Ensure-GitAttributes $VaultRoot
 
     # 1. commit 本地变更
+    $localCommitted = $false
     $status = git status --porcelain --untracked-files=all 2>&1
     if ($LASTEXITCODE -ne 0) {
         Write-Log "ERROR git status 失败：$status"
@@ -200,6 +241,7 @@ try {
         $changed = (git diff --cached --name-only 2>$null | Measure-Object).Count
         git commit -q -m "memory: $stamp ($changed files)" 2>&1 | Out-Null
         if ($LASTEXITCODE -eq 0) {
+            $localCommitted = $true
             Write-Log "COMMIT $changed files"
         } else {
             Write-Log "WARN commit 无变更或失败"
@@ -214,12 +256,14 @@ try {
     }
 
     # 3. git pull --rebase
+    $headBeforePull = (git rev-parse HEAD 2>$null | Out-String).Trim()
     $pullOut = git pull --rebase $Remote $Branch 2>&1
     $pullExit = $LASTEXITCODE
     if ($pullExit -ne 0) {
         Write-Log "WARN pull --rebase 遇到冲突或异常，尝试自动裁决"
         $abortSync = $false
         $abortReason = ""
+        $noticeAlreadyWritten = $false
         $round = 0
         $maxRounds = 10
 
@@ -239,7 +283,7 @@ try {
             }
 
             $rcOutFile = Join-Path $env:TEMP ("agentbrain-resolve-{0}.json" -f ([guid]::NewGuid().ToString("N")))
-            $rcNotices = Join-Path (Resolve-StateDir) "notices.jsonl"
+            $rcNotices = $noticesFile
             $rcArgs = @("-m", "agentbrain", "resolve-conflicts", "--vault", $VaultRoot, "--files") + $unmerged +
                 @("--out", $rcOutFile, "--notices-path", $rcNotices)
             $rcRaw = & $PythonExe @rcArgs 2>&1
@@ -274,6 +318,8 @@ try {
             if ($unresolvedCount -gt 0) {
                 $abortSync = $true
                 $abortReason = "存在 $unresolvedCount 个无法自动裁决的冲突文件，已归档本地副本并放弃本次推送"
+                # resolve-conflicts 已写入对应的 severe notice，避免下面重复落第二条
+                $noticeAlreadyWritten = $true
                 break
             }
 
@@ -294,21 +340,29 @@ try {
         if ($abortSync) {
             git rebase --abort 2>&1 | Out-Null
             Write-Log "SEVERE 同步冲突中止 rebase 并放弃本次 push：$abortReason"
-            Write-SevereNotice "跨机同步冲突中止：$abortReason"
+            if (-not $noticeAlreadyWritten) {
+                Write-SevereNotice "跨机同步冲突中止：$abortReason"
+            }
             exit 0
         }
     }
 
-    # 4. pull 之后执行 reindex
-    if (Test-Path $PythonExe) {
-        $reindexOut = & $PythonExe -m agentbrain reindex 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            Write-Log "REINDEX ok"
+    # 4. 仅当本地有新提交或远端拉取产生变更时才执行 reindex
+    $headAfterPull = (git rev-parse HEAD 2>$null | Out-String).Trim()
+    $remoteChanged = ($headBeforePull -ne $headAfterPull)
+    if ($localCommitted -or $remoteChanged) {
+        if (Test-Path $PythonExe) {
+            $reindexOut = & $PythonExe -m agentbrain reindex 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                Write-Log "REINDEX ok"
+            } else {
+                Write-Log "WARN reindex 失败：$($reindexOut -join ' ')"
+            }
         } else {
-            Write-Log "WARN reindex 失败：$($reindexOut -join ' ')"
+            Write-Log "WARN 找不到解释器 $PythonExe，跳过 reindex"
         }
     } else {
-        Write-Log "WARN 找不到解释器 $PythonExe，跳过 reindex"
+        Write-Log "SKIP 本地无提交且远端无拉取变更，跳过 reindex"
     }
 
     # 5. push

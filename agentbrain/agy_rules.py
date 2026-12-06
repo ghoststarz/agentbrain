@@ -18,8 +18,6 @@ from agentbrain.render import render_boot
 
 GENERATED_MARK = "<!-- generated-by: agentbrain -->"
 
-TOOL_RULES = load_prompt("agy_tool_rules")
-
 
 def agy_rules_path(config: AppConfig | None = None) -> Path:
     """agy 全局规则文件位置：优先 broker.yaml 的 `agy_rules_path`，否则用户主目录。
@@ -39,7 +37,8 @@ def build_agy_rules(config: AppConfig, target: str = "antigravity") -> str:
         f"{GENERATED_MARK}\n"
         f"<!-- 由 AgentBrain 自动生成，请勿手工编辑。改人格请改 SOUL.md，然后执行 `agentbrain sync-agy`。 -->\n\n"
     )
-    return f"{header}{body}\n\n{TOOL_RULES}\n"
+    tool_rules = load_prompt("agy_tool_rules")
+    return f"{header}{body}\n\n{tool_rules}\n"
 
 
 def sync_agy_rules(config: AppConfig, target: str = "antigravity") -> dict[str, Any]:

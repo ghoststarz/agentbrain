@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import difflib
+import hashlib
 import re
 from collections.abc import Iterable
 from pathlib import Path
@@ -72,7 +73,13 @@ def _check_gate(config: AppConfig, ledger: str, *, can_casual: bool = False) -> 
 
 
 VALID_DIARY_KINDS = frozenset({"daily", "wander"})
-_DIARY_ENTRY_LINE_RE = re.compile(r"^-\s*\[(\d{2}:\d{2}:\d{2})\]\s*(?:\([^)]*\))?\s*(.*)$")
+# 署名仅匹配短 ASCII 客户端标识（如 hermes / antigravity / hermes:lily），
+# 避免无署名条目正文以括号开头（如 "(下雨了) 今天心情不错"）时被误吞。
+_DIARY_ENTRY_LINE_RE = re.compile(
+    r"^-\s*\[(\d{2}:\d{2}:\d{2})\]\s*(?:\(([A-Za-z][A-Za-z0-9_.:-]{0,31})\))?\s*(.*)$"
+)
+_DIARY_DATE_HEADER_RE = re.compile(r"^#\s*(\d{4}-\d{2}-\d{2})\b")
+_DIARY_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _WANDER_PREFIX_RE = re.compile(r"^(?:\[wander\]\s*)+", re.IGNORECASE)
 _WANDER_ANY_RE = re.compile(r"\[wander\]", re.IGNORECASE)
 _DEDUPE_STRIP_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
@@ -137,10 +144,60 @@ def _extract_diary_entry_bodies(raw_text: str) -> list[str]:
         m = _DIARY_ENTRY_LINE_RE.match(line.strip())
         if not m:
             continue
-        body = m.group(2).strip()
+        body = m.group(3).strip()
         if body:
             bodies.append(body)
     return bodies
+
+
+def parse_diary_file_entries(path: Path, ledger: str) -> list[dict[str, Any]]:
+    """解析单日日记文件中的所有条目，供独立情景记忆表 `diary_entries` 索引。
+
+    返回每条字典包含：`entry_date`, `time_hm`, `author`, `kind`, `content`, `text_hash`。
+    """
+    if not path.exists() or not path.is_file() or path.is_symlink():
+        return []
+    try:
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+
+    clean_ledger = str(ledger or "").strip().lower() or "public"
+    entry_date = path.stem.strip()
+    if not _DIARY_ISO_DATE_RE.match(entry_date):
+        for ln in raw_text.splitlines():
+            mh = _DIARY_DATE_HEADER_RE.match(ln.strip())
+            if mh:
+                entry_date = mh.group(1)
+                break
+
+    entries: list[dict[str, Any]] = []
+    for raw_line in raw_text.splitlines():
+        m = _DIARY_ENTRY_LINE_RE.match(raw_line.strip())
+        if not m:
+            continue
+        time_hms = m.group(1)
+        time_hm = time_hms[:5]
+        raw_author = (m.group(2) or "").strip()
+        author = normalize_diary_author(raw_author) if raw_author else ""
+        raw_body = m.group(3).strip()
+        if not raw_body:
+            continue
+        kind = "wander" if _WANDER_ANY_RE.search(raw_body) else "daily"
+        content = strip_wander_prefix(raw_body) or raw_body
+        digest_src = f"{entry_date}|{time_hm}|{clean_ledger}|{kind}|{content}"
+        text_hash = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:16]
+        entries.append(
+            {
+                "entry_date": entry_date,
+                "time_hm": time_hm,
+                "author": author,
+                "kind": kind,
+                "content": content,
+                "text_hash": text_hash,
+            }
+        )
+    return entries
 
 
 def normalize_diary_kind(raw: str | None) -> str:
@@ -202,21 +259,27 @@ def append_diary(
     cross_threshold = min(0.9, dedupe_threshold + 0.15)
     if cross_days > 0:
         recent_bodies: list[str] = []
-        for other in iter_diary_files(config, clean_ledger):
-            if other.stem == date_str:
-                continue
-            try:
-                other_date = dt.date.fromisoformat(other.stem)
-            except ValueError:
-                continue
-            if other_date >= cur.date() or (cur.date() - other_date).days > cross_days:
-                continue
-            try:
-                recent_bodies.extend(
-                    _extract_diary_entry_bodies(other.read_text(encoding="utf-8", errors="replace"))
-                )
-            except OSError:
-                continue
+        base_dir = _ledger_dir(config, clean_ledger)
+        if base_dir.exists() and not base_dir.is_symlink():
+            target_date = cur.date()
+            for offset in range(1, cross_days + 1):
+                day_str = (target_date - dt.timedelta(days=offset)).isoformat()
+                year, month = day_str[:4], day_str[5:7]
+                # 按日期精确拼接候选路径，同时兼容 year_month 与 flat 两种布局，不再全目录 rglob
+                for other in (
+                    base_dir / year / month / f"{day_str}.md",
+                    base_dir / f"{day_str}.md",
+                ):
+                    if not other.exists() or other.is_symlink() or not other.is_file():
+                        continue
+                    try:
+                        recent_bodies.extend(
+                            _extract_diary_entry_bodies(
+                                other.read_text(encoding="utf-8", errors="replace")
+                            )
+                        )
+                    except OSError:
+                        continue
         if recent_bodies and _is_near_duplicate(recent_bodies, clean_content, threshold=cross_threshold):
             return {
                 "ok": True,
@@ -291,9 +354,8 @@ def today_diary_status(config: AppConfig, ledger: str = "public") -> dict[str, A
     last_time = ""
     last_author = ""
     # 行格式：- [HH:MM:SS] (client_id) 正文
-    line_re = re.compile(r"^-\s*\[(\d{2}:\d{2}:\d{2})\]\s*(?:\(([^)]*)\))?")
     for line in raw.splitlines():
-        m = line_re.match(line.strip())
+        m = _DIARY_ENTRY_LINE_RE.match(line.strip())
         if not m:
             continue
         count += 1
@@ -389,7 +451,7 @@ def collect_recent_diary_context(
                 if not m:
                     continue
                 time_str = m.group(1)
-                body = " ".join(m.group(2).split()).strip()
+                body = " ".join(m.group(3).split()).strip()
                 if not body:
                     continue
                 formatted = f"{md.stem} {label} [{time_str}] {body}"
@@ -529,7 +591,7 @@ def collect_today_diary_entries(
             if not m:
                 continue
             time_str = m.group(1)
-            body = " ".join(m.group(2).split()).strip()
+            body = " ".join(m.group(3).split()).strip()
             if not body:
                 continue
             records.append((time_str, order, idx, f"[{time_str}] {label} {body}"))

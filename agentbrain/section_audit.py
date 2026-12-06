@@ -14,6 +14,7 @@ from agentbrain.config import AppConfig
 from agentbrain.index import reindex
 from agentbrain.proactive_apply import (
     MAX_DEPRECATED_LINES,
+    SECTION_KEY_ROOTS,
     _ASCII_TOKEN_RE,
     _CJK_RUN_RE,
     _DEPRECATED_LINE_PREFIX,
@@ -33,6 +34,8 @@ from agentbrain.proactive_clock import Clock, SystemClock, ensure_utc
 MAX_PAIRS_PER_FILE = 6
 CONTENT_SIM_MAX_CHARS = 400
 SECTION_PREVIEW_CHARS = 120
+CANDIDATE_BODY_MAX_CHARS = 400
+NON_CANDIDATE_PREVIEW_CHARS = 60
 MAX_RETIRED_SNIPPET_CHARS = 160
 
 
@@ -143,14 +146,24 @@ def discover_audit_candidates(
         fm, _ = _parse_frontmatter_and_body(raw_text)
         note_title = str(fm.get("title") or "").strip() or md.stem
 
-        sections_payload = [
-            {
-                "heading": sec.heading,
-                "key": sec.section_key or "",
-                "preview": " ".join(body.split())[:SECTION_PREVIEW_CHARS],
-            }
-            for sec, body in active_items
-        ]
+        pair_indices: set[int] = set()
+        for i, j, _score in pairs:
+            pair_indices.add(i)
+            pair_indices.add(j)
+
+        sections_payload = []
+        for idx, (sec, body) in enumerate(active_items):
+            compact_body = " ".join(body.split())
+            in_pairs = idx in pair_indices
+            limit = CANDIDATE_BODY_MAX_CHARS if in_pairs else NON_CANDIDATE_PREVIEW_CHARS
+            sections_payload.append(
+                {
+                    "heading": sec.heading,
+                    "key": sec.section_key or "",
+                    "preview": compact_body[:limit],
+                    "in_pairs": in_pairs,
+                }
+            )
         cand_obj = {
             "rel": rel,
             "title": note_title,
@@ -176,12 +189,21 @@ def build_section_audit_prompt(candidate: dict[str, Any]) -> str:
         "",
         "### 当前小节列表",
     ]
+    pair_indices: set[int] = set()
+    for i, j, _score in pairs:
+        pair_indices.add(i)
+        pair_indices.add(j)
+
     for idx, sec in enumerate(sections):
         heading = str(sec.get("heading") or "")
         key = str(sec.get("key") or "") or "(无)"
         preview = str(sec.get("preview") or "")
+        in_pairs = bool(sec.get("in_pairs")) if "in_pairs" in sec else (idx in pair_indices)
         lines.append(f"[{idx}] 标题：{heading} | section_key: {key}")
-        lines.append(f"    正文预览：{preview}")
+        if in_pairs:
+            lines.append(f"    现行正文：{preview[:CANDIDATE_BODY_MAX_CHARS]}")
+        else:
+            lines.append(f"    摘要：{preview[:NON_CANDIDATE_PREVIEW_CHARS]}")
 
     lines.append("")
     lines.append("### 候选相似对")
@@ -324,6 +346,12 @@ def apply_audit(
         if managed is None:
             continue
 
+        fm, _ = _parse_frontmatter_and_body(original_text)
+        is_project_page = (
+            rel.replace("\\", "/").startswith("20_LongTerm/Projects/")
+            or str(fm.get("type") or "").strip().lower() == "project"
+        )
+
         preamble, sections, link_lines = _parse_managed_sections(managed)
         if len(sections) < 2:
             continue
@@ -384,7 +412,14 @@ def apply_audit(
             else:
                 new_body = merged_content
 
-            resolved_key = given_key if given_key else keep_sec.section_key
+            if given_key:
+                if is_project_page:
+                    resolved_key = given_key
+                else:
+                    root = given_key.split(".", 1)[0].strip()
+                    resolved_key = given_key if root in SECTION_KEY_ROOTS else keep_sec.section_key
+            else:
+                resolved_key = keep_sec.section_key
             working_sections[keep_idx] = _ManagedSection(
                 heading=keep_sec.heading,
                 body=new_body,

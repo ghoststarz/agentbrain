@@ -99,6 +99,26 @@ def _format_review_receipts(receipts: Any) -> tuple[list[str], list[int]]:
     return lines, ids
 
 
+def _format_sync_notices(notices: Any) -> tuple[list[tuple[str, str]], list[str]]:
+    """格式化服务端待投递同步/冲突回执，返回 ([(display_line, plain_text), ...], [id, ...])。"""
+    if not isinstance(notices, list) or not notices:
+        return [], []
+    items: list[tuple[str, str]] = []
+    ids: list[str] = []
+    for item in notices:
+        if not isinstance(item, dict):
+            continue
+        nid = str(item.get("id") or "").strip()
+        text = " ".join(str(item.get("text") or "").split()).strip()
+        if not nid or not text:
+            continue
+        kind = str(item.get("kind") or "conflict").strip().lower()
+        glyph = "⚠️" if kind == "severe" else "🔄"
+        items.append((f"{glyph} {text}", text))
+        ids.append(nid)
+    return items, ids
+
+
 
 def _runtime_root() -> Path:
     """与 broker 的 default_runtime_root() 保持一致（插件单文件，不能 import 包）。
@@ -206,7 +226,9 @@ _INJECTED_BLOCK_RE = re.compile(
     r"\[MEMORY_DELTA\][^\n]*\n?|"
     r"\[MEMORY_PREFETCH\][\s\S]*?(?=\n\n|\Z)|"
     r"\[MEMORY_INDEX\][\s\S]*?(?=\n\n|\Z)|"
+    r"\[RECALLED_MOMENTS\][\s\S]*?(?=\n\n|\Z)|"
     r"\[PREVIOUS_REVIEW_RESULT\][^\n]*\n?|"
+    r"\[SYNC_NOTICE\][^\n]*\n?|"
     r"\[DIARY\][^\n]*\n?)"
 )
 
@@ -214,10 +236,136 @@ _SYSTEM_NOTICE_PREFIXES = (
     "[IMPORTANT:",
     "[INTERNAL NOTIFICATION",
     "[PREVIOUS_REVIEW_RESULT]",
+    "[SYNC_NOTICE]",
     "[DIARY]",
+    "[内部触发",
+    "[Cronjob",
+    "[ASYNC",
 )
 _MULTI_BLANK_LINES_RE = re.compile(r"(?:\n[ \t]*){2,}")
 _DEFAULT_MAX_PAYLOAD_CHARS = 16000
+_DEFAULT_PREFETCH_CHARS = 1200
+_DEFAULT_SEED_K = 5
+
+
+def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged: dict[str, Any] = dict(base)
+    for key, val in override.items():
+        if key in merged and isinstance(merged[key], dict) and isinstance(val, dict):
+            merged[key] = _deep_merge_dicts(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
+def _load_merged_yaml_dict(
+    memory_yaml_path: Optional[Path],
+    local_override_path: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
+    """使用 PyYAML 加载 memory.yaml 并可选深度合并 memory.local.yaml；无 PyYAML 时返回 None。"""
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    merged: dict[str, Any] = {}
+    for p in (memory_yaml_path, local_override_path):
+        if p is None or not p.exists():
+            continue
+        try:
+            loaded = yaml.safe_load(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                merged = _deep_merge_dicts(merged, loaded)
+        except Exception:
+            continue
+    return merged
+
+
+def _read_prefetch_settings(
+    memory_yaml_path: Optional[Path],
+    local_override_path: Optional[Path] = None,
+) -> tuple[int, int]:
+    """读取 inject.hermes.prefetch_chars 与 retrieval.seed_k（找不到回退 1200 / 5）。"""
+    prefetch_chars = _DEFAULT_PREFETCH_CHARS
+    seed_k = _DEFAULT_SEED_K
+    merged = _load_merged_yaml_dict(memory_yaml_path, local_override_path)
+    if merged is not None:
+        inject_cfg = merged.get("inject")
+        if isinstance(inject_cfg, dict):
+            hermes_cfg = inject_cfg.get("hermes")
+            if isinstance(hermes_cfg, dict) and hermes_cfg.get("prefetch_chars") is not None:
+                try:
+                    val = int(hermes_cfg["prefetch_chars"])
+                    if val >= 200:
+                        prefetch_chars = val
+                except (TypeError, ValueError):
+                    pass
+        ret_cfg = merged.get("retrieval")
+        if isinstance(ret_cfg, dict) and ret_cfg.get("seed_k") is not None:
+            try:
+                val = int(ret_cfg["seed_k"])
+                if val >= 1:
+                    seed_k = val
+            except (TypeError, ValueError):
+                pass
+        return prefetch_chars, seed_k
+
+    # 无 PyYAML 时的纯 stdlib 降级扫描（按顺序读 base -> local override）
+    for p in (memory_yaml_path, local_override_path):
+        if p is None or not p.exists():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        section = ""
+        sub_section = ""
+        for raw_line in text.splitlines():
+            code = raw_line.split("#", 1)[0].rstrip()
+            if not code.strip():
+                continue
+            indent = len(code) - len(code.lstrip(" "))
+            stripped = code.strip()
+            if indent == 0:
+                section = stripped.rstrip(":") if stripped.endswith(":") else ""
+                sub_section = ""
+                continue
+            if section == "inject":
+                if indent <= 2 and stripped.endswith(":"):
+                    sub_section = stripped.rstrip(":")
+                    continue
+                if sub_section == "hermes" and stripped.startswith("prefetch_chars:"):
+                    try:
+                        val = int(stripped.split(":", 1)[1].strip().strip('"').strip("'"))
+                        if val >= 200:
+                            prefetch_chars = val
+                    except ValueError:
+                        pass
+            elif section == "retrieval" and stripped.startswith("seed_k:"):
+                try:
+                    val = int(stripped.split(":", 1)[1].strip().strip('"').strip("'"))
+                    if val >= 1:
+                        seed_k = val
+                except ValueError:
+                    pass
+    return prefetch_chars, seed_k
+
+
+def _is_paper_digest_notice(text: str) -> bool:
+    """判断是否为每日论文精读类系统通知（需截断保摘要而非静默丢弃）。"""
+    return "每日一篇论文精读" in text or "PROJ-05" in text
+
+
+def _truncate_head_tail(text: str, max_chars: int) -> str:
+    """保留首尾摘要，保证总长度 <= max_chars。"""
+    if len(text) <= max_chars:
+        return text
+    marker = f"\n...[内容过长已截断，原文共 {len(text)} 字]...\n"
+    avail = max_chars - len(marker)
+    if avail <= 20:
+        return text[:max_chars]
+    head_len = int(avail * 0.65)
+    tail_len = avail - head_len
+    return text[:head_len].rstrip() + marker + text[-tail_len:].lstrip()
 
 
 def _extract_user_segment(text: str) -> str:
@@ -364,6 +512,8 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
         self._proactive_enabled: bool = False
         self._proactive_event_capture: bool = False
         self._proactive_max_payload_chars: int = _DEFAULT_MAX_PAYLOAD_CHARS
+        self._prefetch_chars: int = _DEFAULT_PREFETCH_CHARS
+        self._seed_k: int = _DEFAULT_SEED_K
         self._outbox_lock = threading.Lock()
         self._session_turn_seq: dict[str, int] = {}
         # session -> (内容摘要, 首次告警时间戳)：同一条超大系统通知反复出现时只告警一次，
@@ -452,12 +602,39 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
             mem_path = vault_root / "profiles" / "lily" / "memory.yaml"
         return mem_path
 
+    def _resolve_local_override_path(self, cfg_path: Path) -> Optional[Path]:
+        """定位与 broker.yaml 同目录（或显式 memory_local_path）的 memory.local.yaml。"""
+        if not cfg_path.exists():
+            return None
+        try:
+            raw = _parse_flat_yaml(cfg_path.read_text(encoding="utf-8"))
+            explicit = raw.get("memory_local_path")
+            if explicit:
+                p = Path(os.path.expandvars(os.path.expanduser(explicit)))
+                return p if p.exists() else None
+        except Exception:
+            pass
+        candidate = cfg_path.parent / "memory.local.yaml"
+        return candidate if candidate.exists() else None
+
     def _load_turn_capture(self, cfg_path: Path) -> bool:
         try:
             mem_path = self._resolve_memory_yaml_path(cfg_path)
+            local_path = self._resolve_local_override_path(cfg_path)
+            merged = _load_merged_yaml_dict(mem_path, local_path)
+            if merged is not None:
+                diary = merged.get("diary")
+                if isinstance(diary, dict):
+                    return _parse_bool(diary.get("turn_capture", False))
+                return False
             if mem_path is None:
                 return False
-            return _read_diary_turn_capture(mem_path)
+            val = _read_diary_turn_capture(mem_path)
+            if local_path is not None:
+                local_val = _read_diary_turn_capture(local_path)
+                if local_val:
+                    val = local_val
+            return val
         except Exception as exc:
             self._logger.warning("failed to load diary.turn_capture: %s", exc)
             return False
@@ -469,12 +646,51 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
     def _load_proactive_settings(self, cfg_path: Path) -> tuple[bool, bool, int]:
         try:
             mem_path = self._resolve_memory_yaml_path(cfg_path)
+            local_path = self._resolve_local_override_path(cfg_path)
+            merged = _load_merged_yaml_dict(mem_path, local_path)
+            if merged is not None:
+                p_cfg = merged.get("proactive")
+                if not isinstance(p_cfg, dict):
+                    return False, False, _DEFAULT_MAX_PAYLOAD_CHARS
+                enabled = _parse_bool(p_cfg.get("enabled", False))
+                event_capture = _parse_bool(p_cfg.get("event_capture", False))
+                max_payload = _DEFAULT_MAX_PAYLOAD_CHARS
+                raw_max = p_cfg.get("max_payload_chars")
+                if raw_max is not None:
+                    try:
+                        parsed = int(raw_max)
+                        if parsed >= 256:
+                            max_payload = parsed
+                    except (TypeError, ValueError):
+                        pass
+                return enabled, event_capture, max_payload
             if mem_path is None:
                 return False, False, _DEFAULT_MAX_PAYLOAD_CHARS
-            return _read_proactive_capture_settings(mem_path)
+            enabled, event_capture, max_payload = _read_proactive_capture_settings(mem_path)
+            if local_path is not None:
+                l_en, l_ec, l_max = _read_proactive_capture_settings(local_path)
+                # 仅当 local 文件包含 proactive 块时覆盖
+                local_text = local_path.read_text(encoding="utf-8", errors="ignore")
+                if "proactive:" in local_text:
+                    if "enabled:" in local_text:
+                        enabled = l_en
+                    if "event_capture:" in local_text:
+                        event_capture = l_ec
+                    if "max_payload_chars:" in local_text:
+                        max_payload = l_max
+            return enabled, event_capture, max_payload
         except Exception as exc:
             self._logger.warning("failed to load proactive capture flags: %s", exc)
             return False, False, _DEFAULT_MAX_PAYLOAD_CHARS
+
+    def _load_prefetch_settings(self, cfg_path: Path) -> tuple[int, int]:
+        try:
+            mem_path = self._resolve_memory_yaml_path(cfg_path)
+            local_path = self._resolve_local_override_path(cfg_path)
+            return _read_prefetch_settings(mem_path, local_path)
+        except Exception as exc:
+            self._logger.warning("failed to load prefetch settings: %s", exc)
+            return _DEFAULT_PREFETCH_CHARS, _DEFAULT_SEED_K
 
     def initialize(self, session_id: str, **kwargs: Any) -> None:
         try:
@@ -493,6 +709,7 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                 self._proactive_event_capture,
                 self._proactive_max_payload_chars,
             ) = self._load_proactive_settings(cfg_path)
+            self._prefetch_chars, self._seed_k = self._load_prefetch_settings(cfg_path)
             if self._proactive_enabled and self._proactive_event_capture and self._outbox_path().exists():
                 threading.Thread(
                     target=self._flush_outbox,
@@ -503,6 +720,8 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
             self._turn_capture = False
             self._proactive_enabled = False
             self._proactive_event_capture = False
+            self._prefetch_chars = _DEFAULT_PREFETCH_CHARS
+            self._seed_k = _DEFAULT_SEED_K
             self._logger.warning("initialize failed: %s", exc)
 
     def get_config_schema(self) -> list[dict[str, Any]]:
@@ -551,7 +770,21 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
             rev: Optional[int] = None
 
             effective_session_id = str(session_id or self._session_id or "").strip()
-            search_payload: dict[str, Any] = {"query": query, "k": 5, "hops": 1, "inject": True}
+            budget = max(
+                200,
+                int(getattr(self, "_prefetch_chars", _DEFAULT_PREFETCH_CHARS) or _DEFAULT_PREFETCH_CHARS),
+            )
+            seed_k = max(
+                1,
+                int(getattr(self, "_seed_k", _DEFAULT_SEED_K) or _DEFAULT_SEED_K),
+            )
+            search_payload: dict[str, Any] = {
+                "query": query,
+                "k": seed_k,
+                "hops": 1,
+                "inject": True,
+                "include_diary": "auto",
+            }
             if effective_session_id:
                 search_payload["session_id"] = effective_session_id
             # 单次往返：revision 由 /v1/search 一并返回，不再单独探活
@@ -562,6 +795,10 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                 self._last_revision = rev
 
             hits = res.get("hits") or []
+            diary_hits = [
+                dh for dh in (res.get("diary_hits") or [])
+                if isinstance(dh, dict) and str(dh.get("content") or "").strip()
+            ]
             receipt_lines, receipt_ids = _format_review_receipts(res.get("review_receipts"))
             acked_ids: list[int] = []
             if receipt_lines and effective_session_id:
@@ -604,46 +841,107 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                 except Exception as ack_exc:
                     self._logger.warning("review receipts ack failed: %s", ack_exc)
 
-            if not hits or all(bool(hit.get("weak_evidence")) for hit in hits):
-                if receipt_lines:
+            # 消费服务端返回的同步/冲突回执 notices 并立即 ack
+            notice_items, notice_ids = _format_sync_notices(res.get("notices"))
+            notice_fallback_lines: list[str] = []
+            if notice_items:
+                for display_line, plain_text in notice_items:
+                    if effective_session_id and _publish_review_notice(effective_session_id, display_line):
+                        continue
+                    notice_fallback_lines.append(f"[SYNC_NOTICE] {plain_text}")
+                if notice_ids:
+                    try:
+                        self._http_json(
+                            "POST",
+                            "/v1/notices/ack",
+                            {"ids": notice_ids},
+                            timeout=0.5,
+                        )
+                    except Exception as ack_exc:
+                        self._logger.warning("notices ack failed: %s", ack_exc)
+
+            prefix_lines: list[str] = list(receipt_lines) + list(notice_fallback_lines)
+            has_valid_hits = bool(hits) and not all(bool(hit.get("weak_evidence")) for hit in hits)
+
+            if not has_valid_hits and not diary_hits:
+                if prefix_lines:
                     self._last_recall = None
-                    return "\n".join(receipt_lines)[:1200]
+                    return "\n".join(prefix_lines)[:budget]
                 return ""
 
             lines: list[str] = []
-            if rev is not None and prev_revision is not None and rev != prev_revision:
+            if rev is not None and prev_revision is not None and rev != prev_revision and has_valid_hits:
                 lines.append(f"[MEMORY_DELTA] revision {prev_revision} -> {rev}")
-            lines.extend(receipt_lines)
-            lines.append("[MEMORY_INDEX]")
-            used = sum(len(line) + 1 for line in lines) - 1
+            lines.extend(prefix_lines)
+            used = (sum(len(line) + 1 for line in lines) - 1) if lines else 0
+
             count = 0
-            ordered_hits = sorted(
-                hits,
-                key=lambda h: (float(h.get("score") or 0.0), str(h.get("updated") or "")),
-                reverse=True,
-            )
-            for hit in ordered_hits:
-                raw_path = str(hit.get("path") or "").strip()
-                if raw_path:
-                    name = Path(raw_path).stem
-                else:
-                    raw_title = str(hit.get("title") or "").strip()
-                    name = raw_title[:-3] if raw_title.lower().endswith(".md") else raw_title
-                raw_summary = " ".join(str(hit.get("summary") or "").split()).strip()
-                if not raw_summary:
-                    raw_summary = " ".join(str(hit.get("excerpt") or "").split()).strip()[:100]
-                if len(raw_summary) > 120:
-                    raw_summary = raw_summary[:119].rstrip() + "…"
-                entry = f"- {name} — {raw_summary}"
-                if used + len(entry) + 1 > 1200:
-                    break
-                lines.append(entry)
-                used += len(entry) + 1
-                count += 1
-            if count == 0:
-                return "\n".join(receipt_lines)[:1200] if receipt_lines else ""
-            self._last_recall = RecallStatus(provider_label=self.name, count=count)
-            return "\n".join(lines)[:1200]
+            if has_valid_hits:
+                index_header = "[MEMORY_INDEX]"
+                header_cost = len(index_header) + (1 if lines else 0)
+                if used + header_cost <= budget:
+                    index_entries: list[str] = []
+                    sim_used = used + header_cost
+                    ordered_hits = sorted(
+                        hits,
+                        key=lambda h: (float(h.get("score") or 0.0), str(h.get("updated") or "")),
+                        reverse=True,
+                    )
+                    for hit in ordered_hits:
+                        raw_path = str(hit.get("path") or "").strip()
+                        if raw_path:
+                            name = Path(raw_path).stem
+                        else:
+                            raw_title = str(hit.get("title") or "").strip()
+                            name = raw_title[:-3] if raw_title.lower().endswith(".md") else raw_title
+                        raw_summary = " ".join(str(hit.get("summary") or "").split()).strip()
+                        if not raw_summary:
+                            raw_summary = " ".join(str(hit.get("excerpt") or "").split()).strip()[:100]
+                        if len(raw_summary) > 120:
+                            raw_summary = raw_summary[:119].rstrip() + "…"
+                        entry = f"- {name} — {raw_summary}"
+                        if sim_used + len(entry) + 1 > budget:
+                            break
+                        index_entries.append(entry)
+                        sim_used += len(entry) + 1
+                        count += 1
+                    if index_entries:
+                        lines.append(index_header)
+                        lines.extend(index_entries)
+                        used = sim_used
+
+            diary_count = 0
+            if diary_hits:
+                moments_header = "[RECALLED_MOMENTS]"
+                header_cost = len(moments_header) + (1 if lines else 0)
+                if used + header_cost < budget:
+                    moment_entries: list[str] = []
+                    sim_used = used + header_cost
+                    for dh in diary_hits:
+                        d_date = str(dh.get("entry_date") or "").strip()
+                        d_time = str(dh.get("time_hm") or "").strip()
+                        d_content = " ".join(str(dh.get("content") or "").split()).strip()
+                        if not d_content:
+                            continue
+                        if len(d_content) > 120:
+                            d_content = d_content[:119].rstrip() + "…"
+                        stamp = f"{d_date} {d_time}".strip() if d_date else d_time
+                        entry = f"- [{stamp}] {d_content}" if stamp else f"- {d_content}"
+                        if sim_used + len(entry) + 1 > budget:
+                            break
+                        moment_entries.append(entry)
+                        sim_used += len(entry) + 1
+                        diary_count += 1
+                    if moment_entries:
+                        lines.append(moments_header)
+                        lines.extend(moment_entries)
+                        used = sim_used
+
+            total_recalled = count + diary_count
+            if total_recalled == 0:
+                return "\n".join(prefix_lines)[:budget] if prefix_lines else ""
+            self._last_recall = RecallStatus(provider_label=self.name, count=total_recalled)
+            return "\n".join(lines)[:budget]
         except Exception as exc:
             self._logger.warning("prefetch failed: %s", exc)
             return ""
@@ -788,29 +1086,51 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                         or classify_user_turn(content_text) == "system_notice"
                     )
                     if is_system_notice and len(content_text) > self._proactive_max_payload_chars:
-                        # 超大系统通知（后台任务回灌、工具输出回执等）本来就不该进记忆：
-                        # 它会让夜间复盘把预算花在噪声上。这里只做丢弃 + 去重告警。
-                        digest = hashlib.sha1(
-                            content_text.encode("utf-8", "ignore")
-                        ).hexdigest()[:16]
-                        prev = self._oversized_notice_seen.get(eff_session)
-                        if prev is not None and prev[0] == digest:
-                            self._logger.debug(
-                                "skip repeated oversized system_notice turn (%d chars): session=%s digest=%s",
-                                len(content_text),
-                                eff_session,
-                                digest,
+                        if _is_paper_digest_notice(content_text):
+                            # 每日论文精读类通知有长期知识价值：截断保留首尾摘要而非整条静默丢弃
+                            content_text = _truncate_head_tail(
+                                content_text, self._proactive_max_payload_chars
                             )
+                            ev_id = self._derive_turn_event_id(eff_session, messages)
+                            ev_payload = {
+                                "client": "hermes",
+                                "session_id": eff_session,
+                                "event_id": ev_id,
+                                "event_kind": "reference_only",
+                                "content": content_text,
+                                "occurred_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                                "qualifies_nightly": True,
+                            }
+                            self._enqueue_outbox(ev_payload)
+                            threading.Thread(
+                                target=self._flush_outbox,
+                                name="agentbrain-proactive-flush",
+                                daemon=True,
+                            ).start()
                         else:
-                            self._logger.warning(
-                                "skip oversized system_notice turn (%d > %d chars): session=%s digest=%s",
-                                len(content_text),
-                                self._proactive_max_payload_chars,
-                                eff_session,
-                                digest,
-                            )
-                            self._oversized_notice_seen[eff_session] = (digest, time.time())
-                            self._prune_oversized_notice_seen()
+                            # 普通超大系统通知（后台任务回灌、工具输出回执等）本来就不该进记忆：
+                            # 它会让夜间复盘把预算花在噪声上。这里只做丢弃 + 去重告警。
+                            digest = hashlib.sha1(
+                                content_text.encode("utf-8", "ignore")
+                            ).hexdigest()[:16]
+                            prev = self._oversized_notice_seen.get(eff_session)
+                            if prev is not None and prev[0] == digest:
+                                self._logger.debug(
+                                    "skip repeated oversized system_notice turn (%d chars): session=%s digest=%s",
+                                    len(content_text),
+                                    eff_session,
+                                    digest,
+                                )
+                            else:
+                                self._logger.warning(
+                                    "skip oversized system_notice turn (%d > %d chars): session=%s digest=%s",
+                                    len(content_text),
+                                    self._proactive_max_payload_chars,
+                                    eff_session,
+                                    digest,
+                                )
+                                self._oversized_notice_seen[eff_session] = (digest, time.time())
+                                self._prune_oversized_notice_seen()
                     else:
                         ev_id = self._derive_turn_event_id(eff_session, messages)
                         ev_payload = {
