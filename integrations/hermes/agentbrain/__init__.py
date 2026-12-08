@@ -35,8 +35,7 @@ except ImportError:
 _STATIC_PROTOCOL_BLOCK = (
     "[SHARED_BRAIN 记忆协议]\n"
     "- 跨端共享记忆由本地 agentbrain broker 托管，按需通过 prefetch 自动注入相关事实与决策。\n"
-    "- 本块为静态协议说明，不包含动态记忆或日记正文。\n"
-    "- 重要事实或偏好变更可由后台评审自动沉淀；会话压缩前自动同步接力状态。\n"
+    "- 视角锚定：记忆与日记由我（Lily）以第一人称记下，文中「他」即此刻对话的「你」；回复一律自称「我」、称对方「你」，绝不把我自己称作「她」或把眼前人称作「他」。\n"
     "- 需要细节时调用 memory_search / memory_read；不要只凭 MEMORY_INDEX 的摘要推断事实。"
 )
 
@@ -912,7 +911,7 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
 
             diary_count = 0
             if diary_hits:
-                moments_header = "[RECALLED_MOMENTS]"
+                moments_header = "[RECALLED_MOMENTS]（我记下的片段，文中「他」即眼前的「你」；自然带出，自称「我」称对方「你」）"
                 header_cost = len(moments_header) + (1 if lines else 0)
                 if used + header_cost < budget:
                     moment_entries: list[str] = []

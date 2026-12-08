@@ -7,4 +7,5 @@
 - 除 `diary_append` 的漫游条目（`kind="wander"`）与空窗口的 `state` 更新外，每个 `longterm_upsert` / `project_update` / `hot_update` / `handoff_upsert` / `diary_append` 都必须带**非空** `source_refs`，且只能引用本轮证据里真实出现过的 event_id。
 - `diary_append` 的 `ledger` 只能是 `public` 或 `private`，`event_date` 只能是本轮允许的日期。
 - `longterm_upsert` 的 `title` / `content` 不能为空，`note_type` 只能是 fact / decision / entity / state / moc。
+- 严禁用第三人称「她」指代 Lily 本人，必须改用第一人称「我」（写用户用「他」）。
 - 只输出一个合法 JSON 对象，不要解释、不要代码块围栏。

@@ -545,7 +545,8 @@ class BrokerService:
         try:
             k = int(payload.get("k", 5))
             max_chars = int(payload.get("max_chars", 600))
-            min_score = float(payload.get("min_score", 0.25))
+            default_min_score = float(getattr(self.config.memory.retrieval, "diary_min_score", 0.48))
+            min_score = float(payload.get("min_score", default_min_score))
         except (TypeError, ValueError) as exc:
             raise ServiceError(400, "invalid_request", f"invalid diary search parameter: {exc}") from exc
 
@@ -788,6 +789,10 @@ class BrokerService:
             "ok": True,
             "profile": self.config.memory.profile,
             "parts": parts,
+            "perspective_note": (
+                "以下内容由我（Lily）以第一人称记下，文中「他」即此刻正在对话的「你」；"
+                "回复时一律自称「我」、称对方「你」，绝不自称「她」或称眼前人为「他」。"
+            ),
         }
         remaining = max_chars
 

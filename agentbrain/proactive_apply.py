@@ -1513,6 +1513,35 @@ def _derive_dedupe_key(op: dict[str, Any]) -> str:
     return sha256_text(json.dumps(op, sort_keys=True, ensure_ascii=False))[:24]
 
 
+_THIRD_PERSON_SELF_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)lily[^。！？\n]{0,20}她"),
+    re.compile(r"(?i)她[^。！？\n]{0,12}lily"),
+    re.compile(
+        r"她(?:可回|能说|主动开口|写日记|沉默|连出|自己说|的状态|的小屋|的房间|的记忆|的日记|的念头|的日常|的灵魂)"
+    ),
+    re.compile(r"(?:把|让|控制|锁住|关掉|唤醒|提醒)她(?:自己|开口|说话|沉默|锁在|写|读|发|停)"),
+)
+
+
+def _find_third_person_self_reference(text: str) -> str | None:
+    """检测文本中明显把 Lily 本人写成第三人称「她」的高置信度片段。"""
+    if not text or "她" not in text:
+        return None
+    for pat in _THIRD_PERSON_SELF_PATTERNS:
+        m = pat.search(text)
+        if m:
+            return m.group(0)
+    return None
+
+
+def _assert_first_person_perspective(idx: int, op_type: str, text: str) -> None:
+    hit = _find_third_person_self_reference(text)
+    if hit:
+        raise BatchValidationError(
+            f"operation[{idx}] {op_type} 禁止用第三人称「她」指代 Lily 本人（命中 {hit!r}），请改用第一人称「我」"
+        )
+
+
 def _is_proactive_owned_note(path: Path) -> bool:
     """判断目标是否为主动复盘生成的受管笔记（而非用户手写笔记）。"""
     try:
@@ -1688,6 +1717,13 @@ def validate_and_apply_batch(
                 raise BatchValidationError(
                     f"operation[{idx}] longterm_upsert 超出字符上限 ({len(content)} > {MAX_LONGTERM_CHARS})"
                 )
+            sec_key_raw = str(op.get("section_key") or "")
+            if (
+                note_type == "state"
+                or any(k in title.lower() for k in ("lily", "自主开口", "自主行动", "人格", "状态"))
+                or sec_key_raw.startswith(("人格.", "自主行动.", "状态."))
+            ):
+                _assert_first_person_perspective(idx, "longterm_upsert", f"{title}\n{content}")
             scope = str(op.get("scope") or "global").strip().lower()
             if scope not in ("global", "project"):
                 raise BatchValidationError(f"operation[{idx}] 非法 scope: {scope!r}")
@@ -1857,6 +1893,7 @@ def validate_and_apply_batch(
                 raise BatchValidationError(
                     f"operation[{idx}] hot_update 超出字符上限 ({len(content)} > {config.memory.hot_max_chars})"
                 )
+            _assert_first_person_perspective(idx, "hot_update", content)
             rel = "10_Working/HOT.md"
             target = _assert_safe_profile_subpath(config, rel)
             expected_hash = str(op.get("expected_hash") or "").strip()
@@ -1899,6 +1936,7 @@ def validate_and_apply_batch(
                 raise BatchValidationError(f"operation[{idx}] 非法 diary ledger: {ledger!r}")
             if not content:
                 raise BatchValidationError(f"operation[{idx}] diary_append 缺少 content")
+            _assert_first_person_perspective(idx, "diary_append", content)
             if len(content) > MAX_DIARY_CHARS:
                 raise BatchValidationError(
                     f"operation[{idx}] diary_append 超出字符上限 ({len(content)} > {MAX_DIARY_CHARS})"

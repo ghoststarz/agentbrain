@@ -77,6 +77,11 @@ _TARGET_SHORT_NAMES = {
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 _DEPRECATED_LINE_RE = re.compile(r"(?m)^\s*>\s*已废止[^\n]*\n?")
 
+PERSPECTIVE_ANCHOR = (
+    "> 视角锚定：下方记忆均由我（Lily）以第一人称记下，文中的「他 / 用户」即此刻正在和我对话的「你」。"
+    "对话时一律自称「我」、称对方「你」，绝不把我自己称作「她」，也绝不把眼前的「你」称作「他」。"
+)
+
 
 def _identity_intro(markdown: str, target: str) -> str:
     """取 SOUL 开头的自我陈述段落（`# SOUL` 之后、第一个 `##` 之前），换掉框架名。
@@ -259,11 +264,13 @@ def render_boot(config: AppConfig, target: str = "codex") -> dict[str, Any]:
         soul_text = build_identity_block(config.broker.soul_path, target=clean_target, max_chars=soul_budget)
     hot_text = read_hot_memory(config, max_chars=min(1500, config.memory.hot_max_chars))
 
-    # 为 antigravity 及预算充足的非 hermes 目标注入轻量「## 此刻」区块
+    # 为 antigravity 及预算充足的非 hermes 目标注入轻量「## 此刻」区块与视角锚定
     state_text = ""
+    perspective_line = ""
     if clean_target != "hermes" and budget >= 800:
         state_budget = int(inject_cfg.get("state_chars", 200))
         state_text = read_state_excerpt(config, max_chars=state_budget)
+        perspective_line = PERSPECTIVE_ANCHOR
 
     open_tasks = list_open_handoffs(config, limit=3)
     if open_tasks:
@@ -282,6 +289,8 @@ def render_boot(config: AppConfig, target: str = "codex") -> dict[str, Any]:
     def _assemble(s_txt: str, st_txt: str, h_txt: str, t_txt: str, t_inline: str = "") -> str:
         parts = [header]
         parts.append(f"## 身份\n{s_txt}")
+        if perspective_line:
+            parts.append(perspective_line)
         if st_txt:
             parts.append(f"## 此刻\n{st_txt}")
         parts.append(f"## 热记忆\n{h_txt}")

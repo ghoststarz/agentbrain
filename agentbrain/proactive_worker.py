@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -650,6 +651,19 @@ def _compact_event_content(text: str, max_chars: int) -> str:
     return f"{_trim(user_part, u_budget)}{marker}{_trim(asst_part, a_budget)}"
 
 
+_USER_LINE_PREFIX_RE = re.compile(r"(?m)^User:\s*")
+_ASSISTANT_LINE_PREFIX_RE = re.compile(r"(?m)^Assistant:\s*")
+
+
+def _label_event_roles(text: str) -> str:
+    """将对话事件行首的抽象英文角色标为显式中文角色，防止复盘混淆「我(Lily)」与「他(用户)」。"""
+    if not text:
+        return text
+    labeled = _USER_LINE_PREFIX_RE.sub("[他/用户]: ", text)
+    labeled = _ASSISTANT_LINE_PREFIX_RE.sub("[我/Lily]: ", labeled)
+    return labeled
+
+
 def _format_event_block(
     ev: StoredEvent,
     *,
@@ -661,6 +675,8 @@ def _format_event_block(
         safe_content = safe_content[:400]
     if max_content_chars is not None and max_content_chars > 0:
         safe_content = _compact_event_content(safe_content, max_content_chars)
+    if not notice_only:
+        safe_content = _label_event_roles(safe_content)
     safe_content = escape_untrusted_evidence(safe_content)
     meta_part = ""
     if ev.meta:
