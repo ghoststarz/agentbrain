@@ -24,6 +24,7 @@ from agentbrain.config import AppConfig
 from agentbrain.conflicts import ack_notices, list_pending_notices
 from agentbrain.diary import DiaryGateError, append_diary, read_diary, today_diary_status
 from agentbrain.handoff import read_handoff, upsert_handoff
+from agentbrain.impulse import ImpulseStore, curate_impulses
 from agentbrain.index import NEVER_INDEX_FILES, connect_db, ensure_healthy_index, reindex, touch_sections_access
 from agentbrain.links import normalize_note_title, upsert_page_section
 from agentbrain.parse import normalize_section_key, normalize_trigger_order, parse_note, split_frontmatter
@@ -1615,6 +1616,126 @@ class BrokerService:
 
         return ProactiveStore.from_app_config(self.config)
 
+    def _impulse_store(self) -> ImpulseStore:
+        return ImpulseStore.from_app_config(self.config)
+
+    def impulse_pool(self, payload: dict[str, Any], *, can_casual: bool = False) -> dict[str, Any]:
+        """GET /v1/impulse/pool：返回念头池、持续线索与反馈权重快照。"""
+        allow_casual = bool(can_casual or not self.config.memory.diary_gate)
+        try:
+            limit = max(1, min(50, int(payload.get("limit", 12))))
+        except (TypeError, ValueError) as exc:
+            raise ServiceError(400, "invalid_request", f"invalid limit: {exc}") from exc
+        return self._impulse_store().snapshot(allow_casual=allow_casual, limit=limit)
+
+    def impulse_curate(self, payload: dict[str, Any], *, can_casual: bool = False) -> dict[str, Any]:
+        """POST /v1/impulse/curate：执行一次后台静默策展（跨端/长周期/线索/收件/近期私账）。"""
+        allow_casual = bool(can_casual or not self.config.memory.diary_gate)
+        store = self._impulse_store()
+        res = curate_impulses(self.config, store, can_casual=allow_casual)
+        snap = store.snapshot(allow_casual=allow_casual, limit=10)
+        return {**res, "pending_count": snap["pending_count"]}
+
+    def impulse_next(self, payload: dict[str, Any], *, can_casual: bool = False) -> dict[str, Any]:
+        """POST /v1/impulse/next：按动机打分挑选下一张念头卡片，并可选联动 focus_guard。"""
+        allow_casual = bool(can_casual or not self.config.memory.diary_gate)
+        channel = str(payload.get("channel") or "").strip()
+        user_state = str(payload.get("user_state") or "idle").strip().lower()
+        claim = bool(payload.get("claim", True))
+        auto_curate = bool(payload.get("auto_curate", True))
+        try:
+            min_score = float(payload.get("min_score", 0.20))
+        except (TypeError, ValueError) as exc:
+            raise ServiceError(400, "invalid_request", f"invalid min_score: {exc}") from exc
+
+        # 可选：如果客户端传入用户最近一句真人发言，顺带跑一次 focus_guard 供调度侧参考
+        focus_info: dict[str, Any] | None = None
+        recent_user_text = str(payload.get("recent_user_text") or "").strip()
+        if recent_user_text and should_recall_diary is not None:
+            ok_casual, focus_reason = should_recall_diary(
+                recent_user_text,
+                channel=str(payload.get("recent_user_channel") or ""),
+                client_can_casual=allow_casual,
+                config=self.config,
+            )
+            focus_info = {"allow_casual": ok_casual, "reason": focus_reason}
+            if user_state == "idle" and focus_reason == "focused_work":
+                user_state = "post_work"
+
+        store = self._impulse_store()
+        card = store.pick_next(
+            channel=channel,
+            user_state=user_state,
+            allow_casual=allow_casual,
+            claim=claim,
+            min_score=min_score,
+        )
+        curated_info: dict[str, Any] | None = None
+        if card is None and auto_curate:
+            curated_info = curate_impulses(self.config, store, can_casual=allow_casual)
+            card = store.pick_next(
+                channel=channel,
+                user_state=user_state,
+                allow_casual=allow_casual,
+                claim=claim,
+                min_score=min_score,
+            )
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "impulse": card,
+            "user_state": user_state,
+            "perspective_note": (
+                "以下素材由我（Lily）以第一人称记下，文中「他」即此刻要发消息的「你」；"
+                "开口一律自称「我」、称对方「你」，绝不自称「她」或称眼前人为「他」。"
+            ),
+        }
+        if focus_info is not None:
+            out["focus_guard"] = focus_info
+        if curated_info is not None:
+            out["auto_curated"] = curated_info
+        return out
+
+    def impulse_feedback(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST /v1/impulse/feedback：写回互动反馈（replied_deep/replied_brief/ignored/silent）。"""
+        raw_id = payload.get("impulse_id")
+        outcome = str(payload.get("outcome") or "").strip().lower()
+        note = str(payload.get("note") or "").strip()
+        if raw_id is None or not outcome:
+            raise ServiceError(400, "invalid_request", "impulse_id and outcome are required")
+        try:
+            impulse_id = int(raw_id)
+        except (TypeError, ValueError) as exc:
+            raise ServiceError(400, "invalid_request", f"invalid impulse_id: {exc}") from exc
+        try:
+            return self._impulse_store().record_feedback(
+                impulse_id=impulse_id,
+                outcome=outcome,
+                note=note,
+            )
+        except ValueError as exc:
+            raise ServiceError(400, "invalid_request", str(exc)) from exc
+
+    def impulse_thread(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST /v1/impulse/thread：手动新增、更新或完结一条持续个人线索。"""
+        title = str(payload.get("title") or "").strip()
+        summary = str(payload.get("summary") or title).strip()
+        slug = str(payload.get("slug") or "").strip() or None
+        stage = str(payload.get("stage") or "active").strip().lower()
+        if not title:
+            raise ServiceError(400, "invalid_request", "title is required")
+        try:
+            row = self._impulse_store().upsert_thread(
+                title=title,
+                summary=summary,
+                slug=slug,
+                stage=stage,
+                source="manual",
+            )
+            return {"ok": True, "thread": row}
+        except ValueError as exc:
+            raise ServiceError(400, "invalid_request", str(exc)) from exc
+
     def review_events(
         self,
         payload: dict[str, Any],
@@ -1890,6 +2011,11 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                 params: dict[str, Any] = {k: v[-1] for k, v in qs.items() if v}
                 self._send_json(200, svc.persona_context(params, can_casual=identity.can_casual))
                 return
+            if method == "GET" and path == "/v1/impulse/pool":
+                qs = parse_qs(parsed_url.query, keep_blank_values=False)
+                params = {k: v[-1] for k, v in qs.items() if v}
+                self._send_json(200, svc.impulse_pool(params, can_casual=identity.can_casual))
+                return
 
             if method == "POST":
                 payload = self._read_json_body()
@@ -1907,6 +2033,18 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                     return
                 if path == "/v1/persona/context":
                     self._send_json(200, svc.persona_context(payload, can_casual=identity.can_casual))
+                    return
+                if path == "/v1/impulse/curate":
+                    self._send_json(200, svc.impulse_curate(payload, can_casual=identity.can_casual))
+                    return
+                if path == "/v1/impulse/next":
+                    self._send_json(200, svc.impulse_next(payload, can_casual=identity.can_casual))
+                    return
+                if path == "/v1/impulse/feedback":
+                    self._send_json(200, svc.impulse_feedback(payload))
+                    return
+                if path == "/v1/impulse/thread":
+                    self._send_json(200, svc.impulse_thread(payload))
                     return
                 if path == "/v1/read":
                     self._send_json(200, svc.read_note(payload, can_casual=identity.can_casual))

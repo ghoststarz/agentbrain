@@ -175,7 +175,7 @@ def test_render_boot_and_persona_context_include_perspective_anchor(tmp_path: Pa
 
 
 def test_hermes_plugin_static_protocol_within_450_and_anchored() -> None:
-    plugin_path = Path(r"E:\Code\mem-broker\integrations\hermes\agentbrain\__init__.py")
+    plugin_path = Path(__file__).resolve().parent.parent / "integrations" / "hermes" / "agentbrain" / "__init__.py"
     spec = importlib.util.spec_from_file_location("ab_plugin_persp", plugin_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

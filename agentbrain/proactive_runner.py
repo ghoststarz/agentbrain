@@ -80,6 +80,7 @@ class ProactiveRunner:
         self._thread: threading.Thread | None = None
         self._lease_token: str | None = None
         self._last_ide_scan_utc: dt.datetime | None = None
+        self._last_impulse_curate_utc: dt.datetime | None = None
         self._last_heartbeat_log_utc: dt.datetime | None = None
         self._idle_cycles_since_log: int = 0
         self.last_ide_report: IdeScanReport | None = None
@@ -247,6 +248,19 @@ class ProactiveRunner:
             processed += 1
 
         pruned = store.prune_events()
+        # 后台静默策展念头池（每 30 分钟最多跑一次，零前台痕迹，失败不影响主复盘）
+        now_curate_utc = ensure_utc(self.clock.now_utc())
+        if (
+            self._last_impulse_curate_utc is None
+            or (now_curate_utc - self._last_impulse_curate_utc).total_seconds() >= 1800
+        ):
+            try:
+                from agentbrain.impulse import curate_impulses
+
+                curate_impulses(self.config, now_utc=now_curate_utc, can_casual=True)
+                self._last_impulse_curate_utc = now_curate_utc
+            except Exception:
+                pass
         self._persist_runner_status(store)
         return {
             "enabled": True,
