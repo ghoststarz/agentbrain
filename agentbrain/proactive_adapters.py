@@ -47,6 +47,10 @@ class HermesStateDbScanReport:
     skipped_excluded: int
     last_error: str | None = None
     skipped_duplicate: int = 0
+    # 压缩重建会在同一 message_uid 下留下「更小 id 的旧行 + 新行」，新行的时间戳可能被宿主
+    # 改写成重建时刻。这两项用于诊断这类历史复制体与漂移时间戳的拦截量。
+    skipped_replay_copy: int = 0
+    drifted_timestamps: int = 0
 
 
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
@@ -61,6 +65,10 @@ _INJECTED_BLOCK_RE = re.compile(
 
 _EXCLUDED_HERMES_SOURCES = frozenset({"cron", "subagent", "oneshot", "system", "heartbeat", "review"})
 _EXCLUDED_HERMES_SESSION_PREFIXES = ("proactive-review", "system", "heartbeat", "cron", "__internal")
+
+# 一轮 user→assistant 问答允许的最大跨度（秒）。超过它，说明 assistant 行的 timestamp
+# 被压缩重建改写过，采集时应回退到 user 行的真实时间。
+_MAX_TURN_SPAN_SECONDS = 3600.0
 
 _UUID_RE = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
@@ -648,6 +656,8 @@ def scan_hermes_statedb(
     skipped_pre_activation = 0
     skipped_excluded = 0
     skipped_duplicate = 0
+    skipped_replay_copy = 0
+    drifted_timestamps = 0
 
     try:
         uri = f"file:{resolved.as_posix()}?mode=ro"
@@ -675,14 +685,40 @@ def scan_hermes_statedb(
             skipped_pre_activation = int(pre_row["cnt"]) if pre_row is not None else 0
 
         query_ts = 0.0 if catchup else baseline_epoch
+        # 宿主的 messages 表随版本增列；老库/精简库缺列时不能整个扫描崩掉，
+        # 缺什么就退回什么（宁可按旧口径读，也不要每天的事件全丢）。
+        try:
+            msg_cols = {str(c[1]) for c in conn.execute("PRAGMA table_info(messages)")}
+        except Exception:  # noqa: BLE001
+            msg_cols = set()
+        active_clause = "AND m.active = 1" if "active" in msg_cols else ""
+        summary_clause = (
+            "AND COALESCE(m._compressed_summary, 0) = 0"
+            if "_compressed_summary" in msg_cols
+            else ""
+        )
+        if "message_uid" in msg_cols:
+            replay_select = """
+                   EXISTS (
+                       SELECT 1 FROM messages p
+                       WHERE m.message_uid IS NOT NULL
+                         AND p.session_id = m.session_id
+                         AND p.message_uid = m.message_uid
+                         AND p.id < m.id
+                   ) AS is_replay_copy"""
+        else:
+            replay_select = "                   0 AS is_replay_copy"
         rows = conn.execute(
-            """
+            f"""
             SELECT m.id, m.session_id, m.role, m.content, m.finish_reason,
                    m.tool_calls, m.timestamp, m.message_uid,
-                   s.source AS session_source, COALESCE(s.hidden, 0) AS session_hidden
+                   s.source AS session_source, COALESCE(s.hidden, 0) AS session_hidden,
+                   {replay_select}
             FROM messages m
             JOIN sessions s ON s.id = m.session_id
             WHERE m.id > ? AND (m.timestamp IS NULL OR m.timestamp >= ?)
+              {active_clause}
+              {summary_clause}
             ORDER BY m.id ASC
             """,
             (last_msg_id, query_ts),
@@ -709,6 +745,14 @@ def scan_hermes_statedb(
         sid = str(r["session_id"] or "").strip()
         src = str(r["session_source"] or "").strip().lower()
         hidden = int(r["session_hidden"] or 0)
+
+        # 压缩重建会把同一条历史消息以相同 message_uid 重落一行更大的 id，而新行的 timestamp
+        # 可能被宿主改写成「重建时刻」。这类复制体一旦进 pending_users，就会把几天前的对话
+        # 记成今天发生的事（2026-12-09 事故：11-27 的「今天要休息了」被写进当天日记）。
+        # 游标照常推进，避免同一段历史每次扫描都重跑。
+        if int(r["is_replay_copy"] or 0):
+            skipped_replay_copy += 1
+            continue
 
         if _is_excluded_hermes_session(sid, src, hidden):
             skipped_excluded += 1
@@ -750,7 +794,15 @@ def scan_hermes_statedb(
             turn_text = f"User: {user_text}\nAssistant: {clean_text}".strip()
             stable_id = uid or str(row_id)
             event_id = f"hermes:{sid}:msg:{stable_id}"
-            eff_ts = float(ts_val) if ts_val is not None else float(pending.get("ts") or 0.0)
+            user_ts = float(pending.get("ts") or 0.0)
+            asst_ts = float(ts_val) if ts_val is not None else 0.0
+            if user_ts > 0.0 and asst_ts > 0.0 and (asst_ts - user_ts) > _MAX_TURN_SPAN_SECONDS:
+                # 一轮问答不该横跨这么久；超了说明 assistant 行的时间戳被重建改写过。
+                # 以用户那一行的真实时间为准，避免把旧问话算到今天。
+                eff_ts = user_ts
+                drifted_timestamps += 1
+            else:
+                eff_ts = asst_ts if asst_ts > 0.0 else user_ts
             norm_hash = hashlib.sha256(_normalize_for_near_dedupe(turn_text).encode("utf-8")).hexdigest()
             # 只折叠「系统通知」的近重复：真人重复发言（如连发"继续"）必须各自成轮，
             # 否则会丢失真实轮次，也与既有语义冲突。
@@ -825,4 +877,6 @@ def scan_hermes_statedb(
         skipped_excluded=skipped_excluded,
         last_error=None,
         skipped_duplicate=skipped_duplicate,
+        skipped_replay_copy=skipped_replay_copy,
+        drifted_timestamps=drifted_timestamps,
     )

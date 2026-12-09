@@ -63,7 +63,9 @@ def _create_hermes_state_db(db_path: Path) -> None:
             timestamp REAL NOT NULL,
             finish_reason TEXT,
             reasoning TEXT,
-            message_uid TEXT
+            message_uid TEXT,
+            active INTEGER NOT NULL DEFAULT 1,
+            _compressed_summary INTEGER NOT NULL DEFAULT 0
         );
         """
     )
@@ -449,3 +451,95 @@ def test_receipt_honesty_for_no_change_failure_and_nightly(tmp_path: Path) -> No
     assert len(enqueued) == 1
     assert enqueued[0]["event_kind"] == "reference_only"
     assert enqueued[0]["meta"]["child_session_id"] == "child-123"
+
+
+def test_statedb_skips_replay_copy_rows_with_rewritten_timestamps(tmp_path: Path) -> None:
+    """压缩重建留下的「同 uid 新行」不能当成今天的新对话采集。
+
+    事故原型：宿主重建历史时把 assistant/tool 的 timestamp 刷成重建时刻，
+    user 行保留原时间。若不拦截，11-27 的「今天要休息了」会被记进 12-09 的日记。
+    """
+    state_db = tmp_path / "state.db"
+    _create_hermes_state_db(state_db)
+    cfg, _, _, _ = _build_env(tmp_path, state_db_path=state_db)
+    clock = ManualClock(dt.datetime(2026, 11, 17, 7, 0, 0, tzinfo=dt.timezone.utc))
+    store = ProactiveStore.from_app_config(cfg, clock=clock)
+
+    # 2026-11-27 23:05 的真实一轮
+    old_ts = dt.datetime(2026, 11, 27, 23, 5, 43, tzinfo=dt.timezone.utc).timestamp()
+    _insert_hermes_turn(
+        state_db,
+        session_id="sess-replay",
+        source="weixin",
+        hidden=0,
+        user_text="晚安，今天要休息了",
+        assistant_text="晚安。",
+        ts=old_ts,
+        uid_prefix="rp",
+    )
+
+    # 模拟重建：旧行归档，同 message_uid 重落新行；角色不是 user 的行时间戳被改写
+    rebuild_ts = dt.datetime(2026, 12, 9, 17, 8, 56, tzinfo=dt.timezone.utc).timestamp()
+    conn = sqlite3.connect(str(state_db))
+    conn.execute("UPDATE messages SET active = 0 WHERE session_id = 'sess-replay'")
+    originals = conn.execute(
+        "SELECT role, content, message_uid, timestamp FROM messages "
+        "WHERE session_id = 'sess-replay' ORDER BY id"
+    ).fetchall()
+    for role, content, uid, ts in originals:
+        new_ts = ts if role == "user" else rebuild_ts
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
+            "VALUES ('sess-replay', ?, ?, ?, ?)",
+            (role, content, new_ts, uid),
+        )
+    conn.commit()
+    conn.close()
+
+    rep = scan_hermes_statedb(store, state_db)
+
+    assert rep.events_ingested == 0, "历史复制体不该产出任何事件"
+    assert rep.turns_completed == 0
+    assert rep.skipped_replay_copy == 2, "user + assistant 两条复制体都应被跳过"
+
+
+def test_statedb_drifted_assistant_ts_falls_back_to_user_ts(tmp_path: Path) -> None:
+    """assistant 行的 timestamp 被重建改写时，事件时间取 user 行的真实时间。"""
+    state_db = tmp_path / "state.db"
+    _create_hermes_state_db(state_db)
+    cfg, _, _, _ = _build_env(tmp_path, state_db_path=state_db)
+    clock = ManualClock(dt.datetime(2026, 11, 17, 7, 0, 0, tzinfo=dt.timezone.utc))
+    store = ProactiveStore.from_app_config(cfg, clock=clock)
+
+    user_ts = dt.datetime(2026, 11, 27, 23, 5, 43, tzinfo=dt.timezone.utc).timestamp()
+    drifted_ts = user_ts + 12 * 86400.0  # 12 天后的重建时刻
+    _insert_hermes_turn(
+        state_db,
+        session_id="sess-drift",
+        source="weixin",
+        hidden=0,
+        user_text="晚安，今天要休息了",
+        assistant_text="晚安。",
+        ts=user_ts,
+        uid_prefix="drift",
+    )
+    # 只改 assistant 的时间，uid 保持唯一（不是复制体）
+    conn = sqlite3.connect(str(state_db))
+    conn.execute(
+        "UPDATE messages SET timestamp = ? WHERE session_id = 'sess-drift' AND role = 'assistant'",
+        (drifted_ts,),
+    )
+    conn.commit()
+    conn.close()
+
+    rep = scan_hermes_statedb(store, state_db)
+
+    assert rep.events_ingested == 1
+    assert rep.drifted_timestamps == 1, "该轮的 assistant 时间戳应被判定为漂移并回退到 user 时间"
+    with store._read() as rconn:  # noqa: SLF001 -- 测试需要读落库后的真实 occurred_at
+        row = rconn.execute(
+            "SELECT occurred_at_us FROM events WHERE session_id = 'sess-drift' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    assert row is not None
+    assert abs(row[0] / 1e6 - user_ts) < 2.0, "事件时间必须是 11-27 而不是 12-09"
+
