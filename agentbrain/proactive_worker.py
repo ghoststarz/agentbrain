@@ -101,6 +101,78 @@ def format_local_sent_at(occurred_at_us: int | None) -> str:
 
 
 
+_FRONTMATTER_BLOCK_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|$)", re.DOTALL)
+_MANAGED_COMMENT_RE = re.compile(r"(?m)^<!--\s*agentbrain:managed:(?:start|end)\s*-->\s*$\n?")
+_SECTION_KEY_COMMENT_RE = re.compile(r"<!--\s*section_key:\s*(.+?)\s*-->")
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_DEPRECATED_LINE_RE = re.compile(r"(?m)^\s*>\s*已废止[^\n]*\n?")
+_TAIL_META_SECTIONS_RE = re.compile(r"(?ms)^##\s*(?:关联|来源)[^\n]*\n.*?(?=^##\s|\Z)")
+_MULTI_NL_RE = re.compile(r"\n{3,}")
+
+
+def _extract_soul_for_diary(raw_soul: str) -> str:
+    """为纯日记/生活态复盘提取轻量 SOUL：保留「我是谁 + 特质 + 语气」，剥离工程运行规则与外观设定。"""
+    text = raw_soul.strip()
+    if not text:
+        return ""
+    # 剥离 `## 行为约束` / `## 运行规则` 及其之后的工程守则
+    cut_match = re.search(r"(?m)^##\s*(?:行为约束|运行规则)\b", text)
+    if cut_match:
+        text = text[: cut_match.start()].rstrip()
+    # 剥离 `### 外观` 小节（写日记不需要服装清单）
+    text = re.sub(r"(?ms)^###\s*外观[^\n]*\n.*?(?=^#{2,3}\s|\Z)", "", text)
+    text = _MULTI_NL_RE.sub("\n\n", text).strip()
+    return text or raw_soul.strip()
+
+
+def _extract_clean_note_preview(raw_text: str, max_body_chars: int) -> str:
+    """剥离 YAML frontmatter 垃圾（海量 keys / source_refs）、已废止行与尾部关联/来源，
+    提取极简 title/summary + 全部已有 section_key 清单 + 干净正文预览。
+    """
+    if not raw_text or max_body_chars <= 0:
+        return ""
+    title_val = ""
+    summary_val = ""
+    body = raw_text
+    fm = _FRONTMATTER_BLOCK_RE.match(raw_text)
+    if fm:
+        fm_text = fm.group(1)
+        body = raw_text[fm.end() :]
+        for ln in fm_text.splitlines():
+            s = ln.strip()
+            if not title_val and s.lower().startswith("title:"):
+                title_val = s.split(":", 1)[1].strip().strip("'\"")
+            elif not summary_val and s.lower().startswith("summary:"):
+                summary_val = s.split(":", 1)[1].strip().strip("'\"")
+
+    # 先从受管正文提取全部已有 section_key（去重保序），供模型就地更新复用
+    seen_keys: list[str] = []
+    for m in _SECTION_KEY_COMMENT_RE.finditer(body):
+        k = m.group(1).strip()
+        if k and k not in seen_keys:
+            seen_keys.append(k)
+
+    body = _MANAGED_COMMENT_RE.sub("", body)
+    body = _DEPRECATED_LINE_RE.sub("", body)
+    body = _TAIL_META_SECTIONS_RE.sub("", body)
+    body = _HTML_COMMENT_RE.sub("", body)
+    body = _MULTI_NL_RE.sub("\n\n", body).strip()
+
+    meta_lines: list[str] = []
+    if title_val:
+        meta_lines.append(f"title: {title_val}")
+    if summary_val:
+        meta_lines.append(f"summary: {summary_val[:120]}")
+    if seen_keys:
+        meta_lines.append("section_keys: " + ", ".join(seen_keys[:24]))
+
+    prefix = ("\n".join(meta_lines) + "\n") if meta_lines else ""
+    body_budget = max(80, max_body_chars - len(prefix))
+    if len(body) > body_budget:
+        body = body[: body_budget - 1].rstrip() + "…"
+    return (prefix + body).strip()
+
+
 def _system_prompt(
     job_type: str | None = None,
     *,
@@ -110,12 +182,11 @@ def _system_prompt(
     allow_diary: bool = True,
     idle_nightly: bool = False,
 ) -> str:
-    """复盘主提示词：人格从 SOUL.md 运行时热读，与「怎么写」操作规则分离；夜间任务前置专用要求。
+    """复盘主提示词：按任务类型精准拼装 SOUL 与专职规范，消除无关规则与前后矛盾。"""
+    if job_type == "section_audit":
+        # 小节去重体检是纯机械编辑裁决，无需注入整篇人格设定
+        return load_prompt("section_audit")
 
-    `allow_diary=False` 用于夜间复盘的分段轮次：那几轮只产出 digest，日记留给最后一个分段统一写，
-    避免多分段各写一份日记，把一天写成七八条重复流水账。
-    `idle_nightly=True` 用于无新对话的空窗口夜间日记，使用 `review_nightly_idle`。
-    """
     if soul_text is None:
         if soul_path is None:
             raise PromptAssetError("必须提供 soul_text 或 soul_path，禁止静默退化为空人格")
@@ -125,33 +196,45 @@ def _system_prompt(
         if not resolved_soul:
             raise PromptAssetError("soul_text 不能为空，禁止静默退化为空人格")
 
+    diary_soul = _extract_soul_for_diary(resolved_soul)
     persona_block = f"## 你是谁（运行时读取自 SOUL.md，此处不得写死）\n\n{resolved_soul}"
-    if job_type == "section_audit":
-        audit_rules = load_prompt("section_audit")
-        return f"{persona_block}\n\n{audit_rules}"
-    base = load_prompt("review_system")
+    diary_persona_block = f"## 你是谁（运行时读取自 SOUL.md，此处不得写死）\n\n{diary_soul}"
+
     if job_type == "nightly":
         if idle_nightly:
-            addendum_name = "review_nightly_idle"
-        elif allow_diary:
-            addendum_name = "review_nightly_addendum"
-        else:
-            addendum_name = "review_nightly_segment"
-        addendum = load_prompt(addendum_name)
+            # 空窗口纯日记：自包含规范 + 轻量人格，不再拼接工程向 review_system
+            idle_prompt = load_prompt("review_nightly_idle")
+            if window_id:
+                idle_prompt = idle_prompt.replace("<窗口日期>", str(window_id))
+            return f"{idle_prompt}\n\n{diary_persona_block}"
+        if allow_diary:
+            base = load_prompt("review_system")
+            addendum = load_prompt("review_nightly_addendum")
+            if window_id:
+                addendum = addendum.replace("<窗口日期>", str(window_id))
+            return f"{addendum}\n\n{persona_block}\n\n{base}"
+        # 多分段前序分段：只写工作记忆 + digest，不写日记/STATE/BOX
+        seg_addendum = load_prompt("review_nightly_segment")
         if window_id:
-            addendum = addendum.replace("<窗口日期>", str(window_id))
-        # 前置而不是追加：弱模型对末尾的补充要求容易忽略，实测前置才稳定遵守。
-        return f"{addendum}\n\n{persona_block}\n\n{base}"
+            seg_addendum = seg_addendum.replace("<窗口日期>", str(window_id))
+        work_base = load_prompt("review_system_work")
+        return f"{seg_addendum}\n\n{persona_block}\n\n{work_base}"
+
     if job_type == "nightly_work":
         addendum = load_prompt("review_nightly_work")
         if window_id:
             addendum = addendum.replace("<窗口日期>", str(window_id))
-        return f"{addendum}\n\n{persona_block}\n\n{base}"
+        work_base = load_prompt("review_system_work")
+        return f"{addendum}\n\n{persona_block}\n\n{work_base}"
+
     if job_type == "nightly_diary":
-        addendum = load_prompt("review_nightly_diary")
+        # 纯日记 + STATE + BOX 通道：自包含规范 + 轻量人格，不塞数据库 schema 规则
+        diary_prompt = load_prompt("review_nightly_diary")
         if window_id:
-            addendum = addendum.replace("<窗口日期>", str(window_id))
-        return f"{addendum}\n\n{persona_block}\n\n{base}"
+            diary_prompt = diary_prompt.replace("<窗口日期>", str(window_id))
+        return f"{diary_prompt}\n\n{diary_persona_block}"
+
+    base = load_prompt("review_system")
     return f"{persona_block}\n\n{base}"
 
 
@@ -397,7 +480,7 @@ def _strip_diary_ops(
 
 
 def _strip_non_diary_ops(raw_output: Any) -> tuple[Any, int]:
-    """防御性剔除非日记/非 STATE 操作：nightly_diary 通道只允许输出 diary_append 与 note_type=state 的 longterm_upsert。"""
+    """防御性剔除非生活态操作：nightly_diary 通道负责 diary_append、STATE 与 BOX（box_receive / box_send）。"""
     if not isinstance(raw_output, dict):
         return raw_output, 0
     ops = raw_output.get("operations")
@@ -408,13 +491,41 @@ def _strip_non_diary_ops(raw_output: Any) -> tuple[Any, int]:
     for op in ops:
         if isinstance(op, dict):
             op_type = str(op.get("op_type") or "").strip()
-            if op_type == "diary_append" or (
+            if op_type in ("diary_append", "box_receive", "box_send") or (
                 op_type == "longterm_upsert"
                 and str(op.get("note_type") or "").strip().lower() == "state"
             ):
                 kept.append(op)
                 continue
         removed += 1
+    if removed == 0:
+        return raw_output, 0
+    cleaned = dict(raw_output)
+    cleaned["operations"] = kept
+    if not kept:
+        cleaned["outcome"] = "no_change"
+    return cleaned, removed
+
+
+def _strip_non_work_ops(raw_output: Any) -> tuple[Any, int]:
+    """防御性剔除生活态操作：nightly_work / 分段前序只负责工作记忆，剔除 diary_append / STATE / BOX，防并行覆盖。"""
+    if not isinstance(raw_output, dict):
+        return raw_output, 0
+    ops = raw_output.get("operations")
+    if not isinstance(ops, list):
+        return raw_output, 0
+    kept: list[Any] = []
+    removed = 0
+    for op in ops:
+        if isinstance(op, dict):
+            op_type = str(op.get("op_type") or "").strip()
+            if op_type in ("diary_append", "box_receive", "box_send"):
+                removed += 1
+                continue
+            if op_type == "longterm_upsert" and str(op.get("note_type") or "").strip().lower() == "state":
+                removed += 1
+                continue
+        kept.append(op)
     if removed == 0:
         return raw_output, 0
     cleaned = dict(raw_output)
@@ -542,7 +653,7 @@ def _collect_existing_context(
     query_terms = " ".join(ev.content[:120] for ev in events[:5]).strip()
     query_lower = query_terms.lower()
 
-    # 0. 若 HOT.md 存在，纳入快照哈希与摘要（受 hot_budget 约束）
+    # 0. 若 HOT.md 存在，纳入快照哈希与干净正文预览（剥离 frontmatter，受 hot_budget 约束）
     hot_path = config.profile_dir / "10_Working" / "HOT.md"
     if hot_path.exists() and not hot_path.is_symlink():
         hot_text = hot_path.read_text(encoding="utf-8", errors="replace")
@@ -550,13 +661,14 @@ def _collect_existing_context(
         snapshot_hashes["10_Working/HOT.md"] = hot_h
         hot_prefix = f"[10_Working/HOT.md sha256={hot_h}]\n"
         hot_body_limit = max(0, min(600, hot_budget - len(hot_prefix) - 2))
-        hot_entry = f"{hot_prefix}{redact_secrets(hot_text[:hot_body_limit])}"
+        hot_preview = redact_secrets(_extract_clean_note_preview(hot_text, hot_body_limit))
+        hot_entry = f"{hot_prefix}{hot_preview}"
         if hot_body_limit > 0 and len(hot_entry) + 2 <= hot_budget and used + len(hot_entry) + 2 <= budget_chars:
             snippets.append(hot_entry)
             seen_paths.add("10_Working/HOT.md")
             used += len(hot_entry) + 2
 
-    # 1. 项目页摘要：按与当前事件的相关度 + 更新时间降序优先，受 proj_budget 约束
+    # 1. 项目页摘要：按与当前事件的相关度 + 更新时间降序优先，剥离 frontmatter 垃圾，受 proj_budget 约束
     projects_dir = config.profile_dir / "20_LongTerm" / "Projects"
     if projects_dir.exists() and proj_budget > 0:
         proj_candidates: list[tuple[int, float, str, Path, str]] = []
@@ -577,7 +689,8 @@ def _collect_existing_context(
             rel = f"20_LongTerm/Projects/{md_name}"
             h = sha256_text(text)
             snapshot_hashes[rel] = h
-            entry = f"[{rel} sha256={h}]\n{redact_secrets(text[:800])}"
+            preview = redact_secrets(_extract_clean_note_preview(text, 800))
+            entry = f"[{rel} sha256={h}]\n{preview}"
             if proj_used + len(entry) + 2 > proj_budget or used + len(entry) + 2 > budget_chars:
                 continue
             snippets.append(entry)
@@ -601,7 +714,8 @@ def _collect_existing_context(
                 text = full.read_text(encoding="utf-8", errors="replace")
                 h = sha256_text(text)
                 snapshot_hashes[rel] = h
-                entry = f"[{rel} sha256={h}]\n{redact_secrets(text[:600])}"
+                preview = redact_secrets(_extract_clean_note_preview(text, 600))
+                entry = f"[{rel} sha256={h}]\n{preview}"
                 if used + len(entry) + 2 > budget_chars:
                     break
                 snippets.append(entry)
@@ -683,13 +797,21 @@ def _format_event_block(
         safe_meta = {k: v for k, v in ev.meta.items() if k not in ("raw", "thinking")}
         if safe_meta:
             meta_part = f" meta={escape_untrusted_evidence(json.dumps(safe_meta, ensure_ascii=False))}"
-    source_ref = f"{ev.client}:{ev.session_id}:{ev.event_id}"
+    # 紧凑事件头：避免把 64 位 session_id 在 source_ref/event_id/session 中重复打三遍。
+    # 若 event_id 已内嵌 session_id，直接以 event_id 作 ref；否则用 client:session_id:event_id 防跨会话重名。
+    if ev.session_id and ev.session_id in ev.event_id:
+        ref_str = ev.event_id
+    else:
+        ref_str = f"{ev.client}:{ev.session_id}:{ev.event_id}"
     sent_at = format_local_sent_at(ev.occurred_at_us)
-    sent_part = f" sent_at={sent_at}" if sent_at else ""
-    header = (
-        f"[source_ref={source_ref} event_id={ev.event_id} kind={ev.event_kind} client={ev.client} "
-        f"session={ev.session_id} occurred_at={ev.occurred_at_utc}{sent_part} turn_seq={ev.turn_seq}{meta_part}]"
-    )
+    header_parts = [f"event_id={ref_str}"]
+    if sent_at:
+        header_parts.append(f"sent_at={sent_at}")
+    if ev.event_kind and ev.event_kind != "human_turn":
+        header_parts.append(f"kind={ev.event_kind}")
+    if meta_part:
+        header_parts.append(meta_part.strip())
+    header = "[" + " ".join(header_parts) + "]"
     if notice_only:
         return f"{header}\n[系统通知，仅参考]\n{safe_content}"
     return f"{header}\n{safe_content}"
@@ -871,9 +993,11 @@ def segment_job_prompts_with_snapshots(
                 soul_path=config.broker.soul_path,
             ),
         )
-    box_block = _build_box_block(config)
+    # nightly_work 只负责工作记忆，不注入 BOX 与 STATE（统一归 nightly_diary / 增量 / 单路夜间负责）
+    include_life_ctx = job.job_type != "nightly_work"
+    box_block = _build_box_block(config) if include_life_ctx else ""
     box_section = f"\n\n{box_block}" if box_block else ""
-    state_block = _build_state_slots_block(config)
+    state_block = _build_state_slots_block(config) if include_life_ctx else ""
     state_section = f"\n\n{state_block}" if state_block else ""
     recent_diary_section = f"\n\n{recent_diary_block}" if recent_diary_block else ""
     today_diary_section = f"\n\n{today_diary_block}" if today_diary_block else ""
@@ -1294,7 +1418,8 @@ def process_claimed_job(
                 if hb_res is False:
                     raise LeaseMismatchError(f"任务 {job.job_id} runner 租约已失效，中止执行")
 
-    _COMPACT_RETRY_HINT = "\n\n" + load_prompt("review_retry_compact")
+    compact_max_ops = 6 if job.job_type in ("nightly", "nightly_diary") else 4
+    _COMPACT_RETRY_HINT = "\n\n" + load_prompt("review_retry_compact").replace("<MAX_OPS>", str(compact_max_ops))
     last_model_route: dict[str, Any] = {}
     is_idle_nightly = job.job_type == "nightly" and not events
 
@@ -1474,8 +1599,8 @@ def process_claimed_job(
         )
         _refresh_leases()
         if is_work_nightly or (job.job_type == "nightly" and multi_nightly and not is_last_seg):
-            # nightly_work 与多分段前序分段不允许写日记：代码层强制剔除
-            model_out, stripped = _strip_diary_ops(model_out)
+            # nightly_work 与多分段前序分段只负责工作记忆：强制剔除日记/STATE/BOX，防并行覆盖
+            model_out, stripped = _strip_non_work_ops(model_out)
             total_skipped += stripped
             digest = ""
             if isinstance(model_out, dict):
@@ -1567,7 +1692,7 @@ def process_claimed_job(
             )
             _refresh_leases()
             if is_work_nightly or (job.job_type == "nightly" and multi_nightly and not is_last_seg):
-                repaired, stripped2 = _strip_diary_ops(repaired)
+                repaired, stripped2 = _strip_non_work_ops(repaired)
                 total_skipped += stripped2
             elif job.job_type == "nightly_diary":
                 repaired, stripped2 = _strip_non_diary_ops(repaired)

@@ -1,2 +1,2 @@
-IMPORTANT: Your previous reply was not valid JSON (likely truncated).
-Reply again with ONE compact JSON object only: no prose, no code fences, at most 4 operations, each content field under 400 characters.
+注意：上一轮输出不是合法 JSON（大概率被截断）。
+请重新输出**唯一一个紧凑的合法 JSON 对象**：不要解释、不要代码块围栏、最多 <MAX_OPS> 个操作、每条 content 不超过 300 字；若本次为夜间日记任务，请优先确保公账/私账（含至少 1 条 wander）日记完整。

@@ -282,7 +282,10 @@ def test_prompt_assets_cover_fact_pages_and_state_slots() -> None:
         text = load_prompt(name)
         first_line = text.splitlines()[0]
         assert first_line.startswith("你是 Lily 本人"), f"{name} 首句缺少身份声明"
-        assert "状态.现在" in text and "状态.这几天" in text, f"{name} 缺少 state 槽位提醒"
+        if name in ("review_nightly_addendum", "review_nightly_diary", "review_nightly_idle"):
+            assert "状态.现在" in text and "状态.这几天" in text, f"{name} 缺少 state 槽位提醒"
+        else:
+            assert "不改 STATE" in text, f"{name} 应明确声明不改 STATE，避免与 diary 通道并发覆盖"
 
 
 def test_entity_page_creation_is_blocked(tmp_path: Path) -> None:

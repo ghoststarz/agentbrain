@@ -968,19 +968,26 @@ def _curate_cross_channel_events(
 
             is_work = reason == "focused_work"
             client_name = str(r["client"] or "unknown")
+            client_lower = client_name.lower()
+            if client_lower.startswith(("agy", "antigravity", "codex")):
+                scene_label = "刚才在电脑边"
+            elif client_lower.startswith("hermes"):
+                scene_label = "前阵子在另一边"
+            else:
+                scene_label = "刚聊过"
             ts_local = dt.datetime.fromtimestamp(int(r["occurred_at_us"]) / 1_000_000).strftime("%m-%d %H:%M")
             bg = _search_related_background(config, snippet, can_casual=can_casual, limit=1)
 
             card_id = store.enqueue_impulse(
                 topic_type="cross_channel",
-                title=f"跨端动态({client_name})：{_clean_snippet(snippet, 42)}",
+                title=f"{scene_label}聊到的：{_clean_snippet(snippet, 42)}",
                 grounding=f"event:{client_name}:{r['id']}",
                 context_bundle={
-                    "summary": f"[{ts_local} · {client_name}] 你之前提到：{snippet}",
+                    "summary": f"[{ts_local} · {scene_label}] 他之前提到：{snippet}",
                     "background": bg,
                     "source_client": client_name,
                     "is_work_context": is_work,
-                    "tone_hint": "只在闲下来时顺嘴轻带一句关心，绝不要做成工作汇报或建议清单" if is_work else "顺着这个跨端话题自然聊开",
+                    "tone_hint": "只在闲下来时顺嘴轻带一句关心，绝不要做成工作汇报或建议清单" if is_work else "顺着这个话题自然聊开",
                 },
                 salience=0.66 if is_work else 0.74,
                 trigger_hint="post_work" if is_work else "any",

@@ -911,7 +911,7 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
 
             diary_count = 0
             if diary_hits:
-                moments_header = "[RECALLED_MOMENTS]（我记下的片段，文中「他」即眼前的「你」；自然带出，自称「我」称对方「你」）"
+                moments_header = "[RECALLED_MOMENTS]（我的旧日记片段）"
                 header_cost = len(moments_header) + (1 if lines else 0)
                 if used + header_cost < budget:
                     moment_entries: list[str] = []

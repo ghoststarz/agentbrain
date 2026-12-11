@@ -176,8 +176,9 @@ def test_format_local_sent_at_bad_input_is_empty() -> None:
 def test_event_block_carries_local_sent_at() -> None:
     block = _format_event_block(_dummy_event())
     assert "sent_at=11-29 16:49:50" in block
-    # UTC 仍保留，供溯源
-    assert "occurred_at=" in block and "2026-11-29T08:49:50" in block
+    assert "event_id=hermes:s-1:ev-1" in block
+    # 紧凑事件头不再重复塞入冗余 UTC occurred_at=
+    assert "occurred_at=" not in block
 
 
 def test_prompt_header_carries_now_line(tmp_path: Path) -> None:

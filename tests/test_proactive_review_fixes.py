@@ -564,7 +564,7 @@ def test_immutable_segmentation_accumulates_applied_and_dry_run_and_stop_alive(t
                 enabled=True,
                 model_endpoint=srv2.endpoint,
                 model_name="fake",
-                model_max_context_chars=6600,
+                model_max_context_chars=4800,
             ),
         )
         store2 = ProactiveStore.from_app_config(cfg2, clock=clock)
@@ -836,7 +836,7 @@ def test_two_segment_same_project_uses_trusted_post_write_hashes_and_rejects_ext
             enabled=True,
             model_endpoint="http://127.0.0.1:9999/v1",
             model_name="fake",
-            model_max_context_chars=6600,
+            model_max_context_chars=4800,
         ),
     )
     alpha_path = cfg.profile_dir / "20_LongTerm" / "Projects" / "Alpha.md"
@@ -911,7 +911,7 @@ def test_two_segment_same_project_uses_trusted_post_write_hashes_and_rejects_ext
             enabled=True,
             model_endpoint="http://127.0.0.1:9999/v1",
             model_name="fake",
-            model_max_context_chars=6600,
+            model_max_context_chars=4800,
         ),
     )
     alpha2 = cfg2.profile_dir / "20_LongTerm" / "Projects" / "Alpha.md"

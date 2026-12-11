@@ -521,7 +521,8 @@ def test_nightly_section_audit_end_to_end_and_audit_log(tmp_path: Path) -> None:
 
 def test_system_prompt_section_audit_uses_soul_and_asset() -> None:
     prompt = _system_prompt("section_audit", soul_text="SOUL-PROBE")
-    assert "SOUL-PROBE" in prompt
+    # 小节去重体检是纯机械编辑裁决，不再注入整篇人格设定
+    assert "SOUL-PROBE" not in prompt
     assert "银白长发" not in prompt
     assert "section_audit" in prompt
     assert "拿不准就不要合并" in prompt
