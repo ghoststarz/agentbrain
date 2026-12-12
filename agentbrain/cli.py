@@ -373,6 +373,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="可选：把结果 JSON 以 UTF-8 写入该文件（PowerShell 调起时用它，绕开控制台编码）",
     )
 
+    p_media = sub.add_parser("media", help="管理 40_Media 精选多模态记忆")
+    media_sub = p_media.add_subparsers(dest="media_action", required=True)
+    media_sub.add_parser("stats", help="查看媒体库统计与当月配额占用")
+    p_media_list = media_sub.add_parser("list", help="列出最近的精选多模态记忆")
+    p_media_list.add_argument("-k", type=int, default=10, help="返回条数上限")
+    p_media_list.add_argument("--type", dest="media_type", default=None, help="按类型过滤：image/video/audio")
+    p_media_search = media_sub.add_parser("search", help="按关键词检索精选多模态记忆")
+    p_media_search.add_argument("query", nargs="+", help="检索词")
+    p_media_search.add_argument("-k", type=int, default=5, help="返回条数上限")
+    p_media_search.add_argument("--type", dest="media_type", default=None, help="按类型过滤：image/video/audio")
+    p_media_save = media_sub.add_parser("save", help="压缩并收藏一条图片/短视频/音频记忆")
+    p_media_save.add_argument("source_path", help="本地媒体源文件路径")
+    p_media_save.add_argument("--title", required=True, help="简短标题")
+    p_media_save.add_argument("--reason", required=True, help="为什么留它")
+    p_media_save.add_argument("--summary", required=True, help="画面或声音速写")
+    p_media_save.add_argument("--type", dest="media_type", default="auto", help="auto/image/video/audio")
+    p_media_save.add_argument("--clip-start", type=float, default=None, help="音视频起始秒数")
+    p_media_save.add_argument("--clip-duration", type=float, default=None, help="音视频截取秒数")
+    p_media_save.add_argument("--tag", action="append", default=[], help="标签（可重复传入）")
+    p_media_save.add_argument("--related", action="append", default=[], help="关联笔记（可重复传入）")
+    p_media_save.add_argument("--private", action="store_true", help="标记为私密（不进自动召回）")
+    p_media_save.add_argument("--force", action="store_true", help="忽略当月软配额强制收藏")
+    p_media_del = media_sub.add_parser("delete", help="按 media_id 删除精选多模态记忆")
+    p_media_del.add_argument("media_id", help="要删除的 media_id")
+
     register_serve_subparsers(sub)
     return parser
 
@@ -533,6 +558,58 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = store.reconcile_countable_events(force=bool(args.force))
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
+    if args.command == "media":
+        from agentbrain.index import reindex_media_only
+        from agentbrain.media import MediaError, delete_media, get_media_stats, save_media
+        from agentbrain.retrieve import search_media
+
+        action = args.media_action
+        try:
+            if action == "stats":
+                print(json.dumps(get_media_stats(config), ensure_ascii=False, indent=2))
+                return 0
+            if action == "list":
+                res = search_media(config, "*", media_type=args.media_type, k=args.k, can_casual=True)
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+            if action == "search":
+                res = search_media(
+                    config,
+                    " ".join(args.query),
+                    media_type=args.media_type,
+                    k=args.k,
+                    can_casual=True,
+                )
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+            if action == "save":
+                res = save_media(
+                    config,
+                    source_path=args.source_path,
+                    title=args.title,
+                    reason=args.reason,
+                    visual_summary=args.summary,
+                    media_type=args.media_type,
+                    clip_start=args.clip_start,
+                    clip_duration=args.clip_duration,
+                    tags=list(args.tag or []),
+                    related=list(args.related or []),
+                    private=bool(args.private),
+                    source_client="cli",
+                    force=bool(args.force),
+                )
+                reindex_media_only(config)
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+            if action == "delete":
+                res = delete_media(config, args.media_id)
+                reindex_media_only(config)
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+        except MediaError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
+        return 2
     serve_rc = dispatch_serve_command(config, args)
     if serve_rc is not None:
         return serve_rc

@@ -128,7 +128,16 @@ function Write-SevereNotice([string]$text) {
 
 function Ensure-GitAttributes([string]$root) {
     $attrPath = Join-Path $root ".gitattributes"
-    $required = @("* text=auto", "**/30_Diary/** merge=union")
+    $required = @(
+        "* text=auto",
+        "**/30_Diary/** merge=union",
+        "**/40_Media/**/*.webp binary",
+        "**/40_Media/**/*.jpg binary",
+        "**/40_Media/**/*.png binary",
+        "**/40_Media/**/*.mp4 binary",
+        "**/40_Media/**/*.opus binary",
+        "**/40_Media/**/*.mp3 binary"
+    )
     $existing = @()
     if (Test-Path $attrPath) {
         $existing = @(Get-Content -Path $attrPath -Encoding utf8 -ErrorAction SilentlyContinue)

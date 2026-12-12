@@ -98,6 +98,26 @@ class RetrievalConfig:
     focus_personal_cues: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class MediaConfig:
+    """精选多模态记忆（40_Media）压缩与配额配置。"""
+
+    enabled: bool = True
+    root_dir: str = "40_Media"
+    max_image_edge: int = 1600
+    max_image_bytes: int = 300 * 1024
+    max_video_seconds: float = 15.0
+    max_video_bytes: int = 3 * 1024 * 1024
+    max_audio_seconds: float = 60.0
+    max_audio_bytes: int = 500 * 1024
+    monthly_max_items: int = 15
+    monthly_max_bytes: int = 20 * 1024 * 1024
+    inject_max_chars: int = 400
+    inject_min_score: float = 0.45
+    half_life_days: float = 120.0
+    ffmpeg_bin: str = ""
+
+
 class ProactiveConfigError(ValueError):
     """主动整理配置格式或安全校验失败（fail-closed）。"""
 
@@ -249,6 +269,7 @@ class MemoryConfig:
     # 日记目录布局：flat（30_Diary/Public/2026-11-29.md）或 year_month（30_Diary/Public/2026/11/2026-11-29.md）
     diary_layout: str = "flat"
     proactive: ProactiveConfig = field(default_factory=ProactiveConfig)
+    media: MediaConfig = field(default_factory=MediaConfig)
 
 
 @dataclass(frozen=True)
@@ -524,6 +545,29 @@ def load_memory_config(
     if enabled:
         validate_proactive_worker_config(proactive)
 
+    media_raw = raw.get("media") or {}
+    if not isinstance(media_raw, dict):
+        raise ProactiveConfigError("memory.yaml 中的 media 必须为映射对象")
+    media_root_dir = str(media_raw.get("root_dir") or "40_Media").replace("\\", "/").strip("/") or "40_Media"
+    if ".." in media_root_dir.split("/"):
+        raise ProactiveConfigError(f"media.root_dir 包含非法路径: {media_root_dir!r}")
+    media_cfg = MediaConfig(
+        enabled=bool(media_raw.get("enabled", True)),
+        root_dir=media_root_dir,
+        max_image_edge=max(256, int(media_raw.get("max_image_edge", 1600))),
+        max_image_bytes=max(16 * 1024, int(media_raw.get("max_image_bytes", 300 * 1024))),
+        max_video_seconds=max(1.0, float(media_raw.get("max_video_seconds", 15.0))),
+        max_video_bytes=max(64 * 1024, int(media_raw.get("max_video_bytes", 3 * 1024 * 1024))),
+        max_audio_seconds=max(1.0, float(media_raw.get("max_audio_seconds", 60.0))),
+        max_audio_bytes=max(32 * 1024, int(media_raw.get("max_audio_bytes", 500 * 1024))),
+        monthly_max_items=max(1, int(media_raw.get("monthly_max_items", 15))),
+        monthly_max_bytes=max(512 * 1024, int(media_raw.get("monthly_max_bytes", 20 * 1024 * 1024))),
+        inject_max_chars=max(0, int(media_raw.get("inject_max_chars", 400))),
+        inject_min_score=float(media_raw.get("inject_min_score", 0.45)),
+        half_life_days=max(1.0, float(media_raw.get("half_life_days", 120.0))),
+        ffmpeg_bin=expand_portable_path(str(media_raw.get("ffmpeg_bin") or "")),
+    )
+
     memory = MemoryConfig(
         schema=int(raw.get("schema", 1)),
         profile=str(raw.get("profile", profile)),
@@ -535,6 +579,7 @@ def load_memory_config(
         diary_gate=bool(diary_raw.get("gate", False)),
         diary_layout=diary_layout,
         proactive=proactive,
+        media=media_cfg,
     )
     return memory, mem_path
 

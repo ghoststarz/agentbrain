@@ -51,7 +51,7 @@ def _to_json(data: dict[str, Any]) -> str:
 
 
 def create_mcp_server(config: AppConfig, client_id: str = "codex") -> MCPServer:
-    """构建并注册全部 11 个 AgentBrain MCP 工具的 MCPServer 实例。"""
+    """构建并注册全部 14 个 AgentBrain MCP 工具的 MCPServer 实例。"""
     service = BrokerService(config)
     identity = _resolve_stdio_identity(config, client_id)
     mcp = MCPServer("agentbrain")
@@ -173,6 +173,68 @@ def create_mcp_server(config: AppConfig, client_id: str = "codex") -> MCPServer:
     @mcp.tool(name="memory_status", description="Inspect vault index counts, revision, process fingerprint, and index age", annotations=_ro)
     def memory_status() -> str:
         return _to_json(service.status())
+
+    @mcp.tool(
+        name="media_save",
+        description="Save a curated high-value image, short video (<=15s), or audio keepsake into 40_Media/ with auto-compression and indexing",
+        annotations=_rw_append,
+    )
+    def media_save(
+        source_path: str,
+        title: str,
+        reason: str,
+        visual_summary: str,
+        media_type: str = "auto",
+        clip_start: float | None = None,
+        clip_duration: float | None = None,
+        tags: list[str] | None = None,
+        related: list[str] | None = None,
+        private: bool = False,
+        force: bool = False,
+    ) -> str:
+        return _to_json(
+            service.save_media(
+                {
+                    "source_path": source_path,
+                    "title": title,
+                    "reason": reason,
+                    "visual_summary": visual_summary,
+                    "media_type": media_type,
+                    "clip_start": clip_start,
+                    "clip_duration": clip_duration,
+                    "tags": tags or [],
+                    "related": related or [],
+                    "private": private,
+                    "force": force,
+                },
+                identity=identity,
+            )
+        )
+
+    @mcp.tool(
+        name="media_search",
+        description="Search curated multimodal memory keepsakes in 40_Media/ by keyword (or '*' for latest) and return local asset paths",
+        annotations=_ro,
+    )
+    def media_search(
+        query: str = "*",
+        media_type: str | None = None,
+        k: int = 5,
+    ) -> str:
+        return _to_json(
+            service.search_media(
+                {"query": query, "media_type": media_type, "k": k},
+                can_casual=identity.can_casual,
+            )
+        )
+
+    @mcp.tool(
+        name="media_delete",
+        description="Delete a curated multimodal memory keepsake (both asset and card) by media_id",
+        annotations=_rw_idem,
+    )
+    def media_delete(media_id: str) -> str:
+        return _to_json(service.delete_media({"media_id": media_id}, identity=identity))
 
     return mcp
 

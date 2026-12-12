@@ -17,6 +17,7 @@ from agentbrain.config import AppConfig, RetrievalConfig
 from agentbrain.index import (
     _ensure_chunks_columns,
     _ensure_diary_tables,
+    _ensure_media_tables,
     _ensure_notes_columns,
     connect_db,
     touch_sections_access,
@@ -1229,3 +1230,171 @@ def filter_hits_for_inject(result: dict[str, Any], min_score: float) -> dict[str
     else:
         filtered["total_chars"] = sum(_inject_cost(h) for h in kept)
     return filtered
+
+
+def search_media(
+    config: AppConfig,
+    query: str = "",
+    *,
+    media_type: str | None = None,
+    k: int = 5,
+    can_casual: bool = False,
+    min_score: float = 0.0,
+    max_chars: int | None = None,
+) -> dict[str, Any]:
+    """在物理隔离的 media_assets + media_fts 中检索精选多模态记忆。
+
+    - 若 query 为空或为 '*'，按 created 倒序返回最近 k 条；
+    - private=1 的资产仅在 can_casual=True 时返回；
+    - 每条结果动态附带本机 asset_abs_path（不依赖跨机绝对路径）。
+    """
+    db_path = config.broker.db_path
+    if not db_path.exists():
+        return {"hits": [], "total_chars": 0, "truncated": False}
+
+    eff_k = max(1, min(int(k), 20))
+    eff_min_score = max(0.0, float(min_score))
+    eff_max_chars = (
+        max(80, int(max_chars))
+        if max_chars is not None
+        else max(200, int(config.memory.media.inject_max_chars or 400) * 4)
+    )
+    clean_type = str(media_type or "").strip().lower()
+    if clean_type not in ("", "all", "image", "video", "audio"):
+        return {"hits": [], "total_chars": 0, "truncated": False}
+
+    profile_dir = config.profile_dir
+    clean_query = str(query or "").strip()
+
+    def _row_to_hit(row: sqlite3.Row, score: float) -> dict[str, Any]:
+        asset_rel = str(row["asset_rel_path"])
+        try:
+            tags = json.loads(str(row["tags_json"] or "[]"))
+        except json.JSONDecodeError:
+            tags = []
+        try:
+            related = json.loads(str(row["related_json"] or "[]"))
+        except json.JSONDecodeError:
+            related = []
+        return {
+            "media_id": str(row["media_id"]),
+            "title": str(row["title"]),
+            "media_type": str(row["media_type"]),
+            "created": str(row["created"]),
+            "reason": str(row["reason"]),
+            "visual_summary": str(row["visual_summary"]),
+            "tags": tags if isinstance(tags, list) else [],
+            "related": related if isinstance(related, list) else [],
+            "card_rel_path": str(row["card_rel_path"]),
+            "asset_rel_path": asset_rel,
+            "asset_abs_path": str((profile_dir / asset_rel).resolve()),
+            "size_bytes": int(row["size_bytes"] or 0),
+            "duration_sec": row["duration_sec"],
+            "private": bool(row["private"]),
+            "score": round(float(score), 4),
+        }
+
+    with connect_db(db_path) as conn:
+        _ensure_media_tables(conn)
+        total_media = int(conn.execute("SELECT COUNT(*) FROM media_assets").fetchone()[0])
+        if total_media == 0:
+            return {"hits": [], "total_chars": 0, "truncated": False}
+
+        # 空查询或 '*'：按创建时间倒序列出最近收藏
+        if not clean_query or clean_query == "*":
+            where_clauses: list[str] = []
+            params: list[Any] = []
+            if not can_casual:
+                where_clauses.append("private = 0")
+            if clean_type in ("image", "video", "audio"):
+                where_clauses.append("media_type = ?")
+                params.append(clean_type)
+            where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+            rows = conn.execute(
+                f"""
+                SELECT * FROM media_assets
+                {where_sql}
+                ORDER BY created DESC, id DESC
+                LIMIT ?
+                """,
+                (*params, eff_k),
+            ).fetchall()
+            hits = [_row_to_hit(r, 1.0) for r in rows]
+            total_chars = sum(len(h["title"]) + len(h["reason"]) + len(h["visual_summary"]) for h in hits)
+            return {"hits": hits, "total_chars": total_chars, "truncated": False}
+
+        fts_expr, all_tokens, evidence_tokens = segment_query(clean_query)
+        if not fts_expr:
+            return {"hits": [], "total_chars": 0, "truncated": False}
+
+        is_single_cjk_only = not evidence_tokens and bool(all_tokens)
+        raw_active = evidence_tokens if evidence_tokens else all_tokens
+        active_tokens = _cap_query_tokens(raw_active, max_tokens=_MAX_QUERY_TOKENS)
+        if not active_tokens:
+            return {"hits": [], "total_chars": 0, "truncated": False}
+        if len(active_tokens) != len(raw_active):
+            joiner = " AND " if is_single_cjk_only else " OR "
+            fts_expr = joiner.join(f'"{t}"' for t in active_tokens)
+
+        where_clauses = ["media_fts MATCH ?"]
+        params = [fts_expr]
+        if not can_casual:
+            where_clauses.append("m.private = 0")
+        if clean_type in ("image", "video", "audio"):
+            where_clauses.append("m.media_type = ?")
+            params.append(clean_type)
+
+        rows = conn.execute(
+            f"""
+            SELECT m.*, f.segmented_text, bm25(media_fts) AS bm25_rank
+            FROM media_fts f
+            JOIN media_assets m ON m.id = f.media_row_id
+            WHERE {' AND '.join(where_clauses)}
+            ORDER BY bm25(media_fts) ASC
+            LIMIT 40
+            """,
+            params,
+        ).fetchall()
+        if not rows:
+            return {"hits": [], "total_chars": 0, "truncated": False}
+
+        half_life = max(1.0, float(config.memory.media.half_life_days or 120.0))
+        today = dt.date.today()
+        raw_bm25_vals = [max(0.0, -float(r["bm25_rank"])) for r in rows]
+        max_bm25 = max(raw_bm25_vals) if raw_bm25_vals else 0.0
+        denom_tokens = max(1, min(len(active_tokens), 6))
+
+        scored: list[dict[str, Any]] = []
+        for idx, row in enumerate(rows):
+            seg_set = set(str(row["segmented_text"] or "").split())
+            hit_toks = [t for t in active_tokens if t in seg_set]
+            if not hit_toks:
+                continue
+            coverage = min(1.0, len(hit_toks) / denom_tokens)
+            bm25_norm = (raw_bm25_vals[idx] / max_bm25) if max_bm25 > 0.0 else (1.0 / (idx + 1))
+            relevance = 0.65 * coverage + 0.35 * bm25_norm
+            cdate = _parse_date(str(row["created"]))
+            age_days = max(0, (today - cdate).days) if cdate is not None else 0
+            decay = float(2.0 ** (-age_days / half_life))
+            score = round(relevance * decay, 4)
+            if score < eff_min_score:
+                continue
+            scored.append(_row_to_hit(row, score))
+
+    scored.sort(key=lambda item: (item["score"], item["created"]), reverse=True)
+    final_hits: list[dict[str, Any]] = []
+    total_chars = 0
+    truncated = False
+    for hit in scored[:eff_k]:
+        cost = len(hit["title"]) + len(hit["reason"]) + len(hit["visual_summary"]) + 40
+        if final_hits and total_chars + cost > eff_max_chars:
+            truncated = True
+            break
+        final_hits.append(hit)
+        total_chars += cost
+
+    return {
+        "hits": final_hits,
+        "total_chars": total_chars,
+        "truncated": truncated,
+    }

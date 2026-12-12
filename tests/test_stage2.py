@@ -371,6 +371,9 @@ def test_mcp_server_registers_all_tools_with_annotations(stage2_env: tuple[AppCo
         "diary_read",
         "diary_search",
         "memory_status",
+        "media_save",
+        "media_search",
+        "media_delete",
     }
     assert expected == names
     for tool in tools:

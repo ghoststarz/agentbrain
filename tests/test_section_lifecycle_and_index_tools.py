@@ -464,11 +464,11 @@ def test_plugin_tools_schema_search_read_and_security_rejection(tmp_path: Path) 
         provider._base_url = f"http://127.0.0.1:{port}"
         provider._token = "tok-test-123"
 
-        # 1. get_tool_schemas() 返回 2 个 OpenAI function-calling schema
+        # 1. get_tool_schemas() 返回 5 个 OpenAI function-calling schema（含精选多模态工具）
         schemas = provider.get_tool_schemas()
-        assert len(schemas) == 2
+        assert len(schemas) == 5
         names = [s["function"]["name"] for s in schemas]
-        assert names == ["memory_search", "memory_read"]
+        assert names == ["memory_search", "memory_read", "media_save", "media_search", "media_delete"]
         assert all(s["type"] == "function" for s in schemas)
 
         # 协议块包含新规则

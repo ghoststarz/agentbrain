@@ -36,7 +36,8 @@ _STATIC_PROTOCOL_BLOCK = (
     "[SHARED_BRAIN 记忆协议]\n"
     "- 跨端共享记忆由本地 agentbrain broker 托管，按需通过 prefetch 自动注入相关事实与决策。\n"
     "- 视角锚定：记忆与日记由我（Lily）以第一人称记下，文中「他」即此刻对话的「你」；回复一律自称「我」、称对方「你」，绝不把我自己称作「她」或把眼前人称作「他」。\n"
-    "- 需要细节时调用 memory_search / memory_read；不要只凭 MEMORY_INDEX 的摘要推断事实。"
+    "- 需要细节时调用 memory_search / memory_read；不要只凭 MEMORY_INDEX 的摘要推断事实。\n"
+    "- 精选多模态记忆（40_Media/）：遇到值得长期珍藏的生活画面、情感瞬间、作品里程碑或关键视觉参考时，可自主调用 media_save 收藏（视频截 ≤15s）；一次性报错截图、临时聊天截图、通用表情包禁止入库。回忆画面用 media_search，需要看细节按返回的 asset_abs_path 回看原件。"
 )
 
 _CATEGORY_LABELS = {
@@ -887,8 +888,12 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
 
             prefix_lines: list[str] = list(receipt_lines) + list(notice_fallback_lines)
             has_valid_hits = bool(hits) and not all(bool(hit.get("weak_evidence")) for hit in hits)
+            media_hits = [
+                mh for mh in (res.get("media_hits") or [])
+                if isinstance(mh, dict)
+            ]
 
-            if not has_valid_hits and not diary_hits:
+            if not has_valid_hits and not diary_hits and not media_hits:
                 if prefix_lines:
                     self._last_recall = None
                     return "\n".join(prefix_lines)[:budget]
@@ -962,7 +967,39 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                         lines.extend(moment_entries)
                         used = sim_used
 
-            total_recalled = count + diary_count
+            media_count = 0
+            if media_hits:
+                media_header = "[MEDIA_MOMENTS]（精选多模态记忆）"
+                header_cost = len(media_header) + (1 if lines else 0)
+                if used + header_cost < budget:
+                    media_entries: list[str] = []
+                    sim_used = used + header_cost
+                    _type_label = {"image": "图片", "video": "短视频", "audio": "音频"}
+                    for mh in media_hits:
+                        m_title = " ".join(str(mh.get("title") or "").split()).strip()
+                        m_reason = " ".join(str(mh.get("reason") or "").split()).strip()
+                        m_path = str(mh.get("asset_abs_path") or mh.get("asset_rel_path") or "").strip()
+                        m_date = str(mh.get("created") or "")[:10]
+                        m_kind = _type_label.get(str(mh.get("media_type") or "").lower(), "媒体")
+                        if not m_title and not m_reason:
+                            continue
+                        if len(m_reason) > 80:
+                            m_reason = m_reason[:79].rstrip() + "…"
+                        stamp = f"{m_date} · {m_kind}" if m_date else m_kind
+                        entry = f"- [{stamp}] {m_title}：{m_reason}"
+                        if m_path:
+                            entry += f" (asset: {m_path})"
+                        if sim_used + len(entry) + 1 > budget:
+                            break
+                        media_entries.append(entry)
+                        sim_used += len(entry) + 1
+                        media_count += 1
+                    if media_entries:
+                        lines.append(media_header)
+                        lines.extend(media_entries)
+                        used = sim_used
+
+            total_recalled = count + diary_count + media_count
             if total_recalled == 0:
                 return "\n".join(prefix_lines)[:budget] if prefix_lines else ""
             self._last_recall = RecallStatus(provider_label=self.name, count=total_recalled)
@@ -1357,6 +1394,112 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                     },
                 },
             },
+            {
+                "type": "function",
+                "function": {
+                    "name": "media_save",
+                    "description": "将值得珍藏的图片、短视频（<=15秒）或音频压缩并收藏进 40_Media/ 记忆库。仅用于高价值瞬间或里程碑，禁止收藏临时报错截图和通用表情包。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "source_path": {
+                                "type": "string",
+                                "description": "本地图片、视频或音频文件路径",
+                            },
+                            "title": {
+                                "type": "string",
+                                "description": "简短可读标题（如：银灰车模开箱）",
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "为什么决定留下它（语境、情绪或纪念意义，<=160字）",
+                            },
+                            "visual_summary": {
+                                "type": "string",
+                                "description": "客观的画面/声音速写，供文本检索与纯文本模型兜底（<=240字）",
+                            },
+                            "media_type": {
+                                "type": "string",
+                                "description": "auto / image / video / audio，默认 auto",
+                                "default": "auto",
+                            },
+                            "clip_start": {
+                                "type": "number",
+                                "description": "音视频截取起始秒数（可选）",
+                            },
+                            "clip_duration": {
+                                "type": "number",
+                                "description": "音视频截取时长秒数（视频上限 15 秒，可选）",
+                            },
+                            "tags": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "关键词标签列表（可选）",
+                            },
+                            "related": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "关联笔记名（可选，如 FACT-02-日常）",
+                            },
+                            "private": {
+                                "type": "boolean",
+                                "description": "是否为私密收藏（默认 false）",
+                                "default": False,
+                            },
+                            "force": {
+                                "type": "boolean",
+                                "description": "超出月度软配额时是否强制保存（仅在用户明确要求时传 true）",
+                                "default": False,
+                            },
+                        },
+                        "required": ["source_path", "title", "reason", "visual_summary"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "media_search",
+                    "description": "按关键词检索 40_Media/ 精选多模态记忆（传 '*' 列出最近收藏），返回理由、速写与本机 asset_abs_path。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "检索关键词或 '*'（列出最近收藏）",
+                                "default": "*",
+                            },
+                            "media_type": {
+                                "type": "string",
+                                "description": "按类型过滤：image / video / audio（可选）",
+                            },
+                            "k": {
+                                "type": "integer",
+                                "description": "返回条数上限，默认 5",
+                                "default": 5,
+                            },
+                        },
+                        "required": [],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "media_delete",
+                    "description": "按 media_id 删除一条精选多模态记忆（同时移除原件与卡片）。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "media_id": {
+                                "type": "string",
+                                "description": "要删除的 media_id",
+                            },
+                        },
+                        "required": ["media_id"],
+                    },
+                },
+            },
         ]
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs: Any) -> str:
@@ -1417,6 +1560,42 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                 if res.get("truncated"):
                     out["truncated"] = True
                 return json.dumps(out, ensure_ascii=False)
+
+            if tool_name == "media_save":
+                req_payload = {
+                    "source_path": str(params.get("source_path") or "").strip(),
+                    "title": str(params.get("title") or "").strip(),
+                    "reason": str(params.get("reason") or "").strip(),
+                    "visual_summary": str(params.get("visual_summary") or "").strip(),
+                    "media_type": str(params.get("media_type") or "auto").strip().lower(),
+                    "tags": params.get("tags") if isinstance(params.get("tags"), list) else [],
+                    "related": params.get("related") if isinstance(params.get("related"), list) else [],
+                    "private": bool(params.get("private", False)),
+                    "force": bool(params.get("force", False)),
+                }
+                if params.get("clip_start") is not None:
+                    req_payload["clip_start"] = params.get("clip_start")
+                if params.get("clip_duration") is not None:
+                    req_payload["clip_duration"] = params.get("clip_duration")
+                res = self._http_json("POST", "/v1/media/save", req_payload, timeout=30.0)
+                return json.dumps(res, ensure_ascii=False)
+
+            if tool_name == "media_search":
+                req_payload = {
+                    "query": str(params.get("query") or "*").strip(),
+                    "k": max(1, int(params.get("k", 5))),
+                }
+                if params.get("media_type"):
+                    req_payload["media_type"] = str(params.get("media_type")).strip().lower()
+                res = self._http_json("POST", "/v1/media/search", req_payload, timeout=2.0)
+                return json.dumps(res, ensure_ascii=False)
+
+            if tool_name == "media_delete":
+                media_id = str(params.get("media_id") or "").strip()
+                if not media_id:
+                    return json.dumps({"error": "media_id is required"}, ensure_ascii=False)
+                res = self._http_json("POST", "/v1/media/delete", {"media_id": media_id}, timeout=5.0)
+                return json.dumps(res, ensure_ascii=False)
 
             return json.dumps({"error": f"unknown tool: {tool_name}"}, ensure_ascii=False)
         except urllib.error.HTTPError as http_exc:

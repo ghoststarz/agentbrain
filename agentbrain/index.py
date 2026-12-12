@@ -18,6 +18,7 @@ _logger = logging.getLogger(__name__)
 from agentbrain.atomic import _replace_with_retry, _unlink_with_retry, atomic_write_json
 from agentbrain.config import AppConfig
 from agentbrain.diary import iter_diary_files, parse_diary_file_entries
+from agentbrain.media import iter_media_cards, parse_media_card
 from agentbrain.parse import parse_note, sanitize_for_index
 from agentbrain.segment import segment_for_index
 
@@ -144,6 +145,34 @@ CREATE VIRTUAL TABLE IF NOT EXISTS diary_fts USING fts5(
     entry_id UNINDEXED,
     segmented_text
 );
+
+CREATE TABLE IF NOT EXISTS media_assets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id TEXT UNIQUE NOT NULL,
+    card_rel_path TEXT UNIQUE NOT NULL,
+    asset_rel_path TEXT NOT NULL,
+    media_type TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    duration_sec REAL,
+    created TEXT NOT NULL,
+    source_client TEXT NOT NULL DEFAULT '',
+    private INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    related_json TEXT NOT NULL DEFAULT '[]',
+    reason TEXT NOT NULL DEFAULT '',
+    visual_summary TEXT NOT NULL DEFAULT '',
+    mtime REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_assets_sha256 ON media_assets(sha256);
+CREATE INDEX IF NOT EXISTS idx_media_assets_created ON media_assets(created);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
+    media_row_id UNINDEXED,
+    segmented_text
+);
 """
 
 
@@ -268,6 +297,43 @@ def _ensure_diary_tables(conn: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_media_tables(conn: sqlite3.Connection) -> None:
+    """兼容旧库：原位补齐物理隔离的精选多模态记忆表 `media_assets` 与 `media_fts`。"""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS media_assets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            media_id TEXT UNIQUE NOT NULL,
+            card_rel_path TEXT UNIQUE NOT NULL,
+            asset_rel_path TEXT NOT NULL,
+            media_type TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            duration_sec REAL,
+            created TEXT NOT NULL,
+            source_client TEXT NOT NULL DEFAULT '',
+            private INTEGER NOT NULL DEFAULT 0,
+            title TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            related_json TEXT NOT NULL DEFAULT '[]',
+            reason TEXT NOT NULL DEFAULT '',
+            visual_summary TEXT NOT NULL DEFAULT '',
+            mtime REAL NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_media_assets_sha256 ON media_assets(sha256)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_media_assets_created ON media_assets(created)")
+    conn.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
+            media_row_id UNINDEXED,
+            segmented_text
+        )
+        """
+    )
+
+
 def init_db(config: AppConfig) -> Path:
     """初始化运行时目录与数据库表结构（仅此处执行一次 WAL 切换）。"""
     config.broker.ensure_runtime_dirs()
@@ -278,6 +344,7 @@ def init_db(config: AppConfig) -> Path:
         _ensure_notes_columns(conn)
         _ensure_chunks_columns(conn)
         _ensure_diary_tables(conn)
+        _ensure_media_tables(conn)
         now = dt.datetime.now(dt.timezone.utc).isoformat()
         conn.execute(
             """
@@ -295,7 +362,7 @@ def init_db(config: AppConfig) -> Path:
 #           一旦被索引就会通过 search / prefetch 漏进模型上下文。
 # 50_Inbox/new：已下线功能的遗留安全护栏，防止旧目录或外部误放的未审卡片参与检索与注入。
 # 90_Archive：已退役的内容。保留是为了"不硬删"，但它的语义就是不该再被检索到。
-NEVER_INDEX_DIRS = ("30_Diary", "40_Sessions", "50_Inbox/new", "90_Archive")
+NEVER_INDEX_DIRS = ("30_Diary", "40_Media", "40_Sessions", "50_Inbox/new", "90_Archive")
 # 单文件级排除：BOX.md 是与他交换东西的盒子，含「保险柜」私密段，整篇不进索引、不进检索。
 NEVER_INDEX_FILES = ("20_LongTerm/Entities/BOX.md",)
 _NEVER_INDEX_DIRS_LOWER = tuple(d.lower() for d in NEVER_INDEX_DIRS)
@@ -575,6 +642,109 @@ def reindex_diary_only(
         }
 
 
+def sync_media_index(conn: sqlite3.Connection, config: AppConfig) -> int:
+    """将 40_Media/ 下的精选多模态记忆卡片增量同步至物理隔离的 media_assets + media_fts 表。"""
+    _ensure_media_tables(conn)
+    profile_dir = config.profile_dir
+    root_dir_name = config.memory.media.root_dir
+    card_paths = iter_media_cards(profile_dir, root_dir_name)
+
+    existing_rows = conn.execute(
+        "SELECT id, card_rel_path, mtime FROM media_assets"
+    ).fetchall()
+    existing_by_path: dict[str, sqlite3.Row] = {str(r["card_rel_path"]): r for r in existing_rows}
+    seen_paths: set[str] = set()
+    changed = 0
+
+    for card_path in card_paths:
+        rel_path = card_path.relative_to(profile_dir).as_posix()
+        try:
+            mtime = float(card_path.stat().st_mtime)
+        except OSError:
+            continue
+        prev = existing_by_path.get(rel_path)
+        if prev is not None and abs(float(prev["mtime"]) - mtime) < 1e-6:
+            # 确认对应资产文件仍存在
+            card_check = parse_media_card(card_path, profile_dir)
+            if card_check is not None:
+                seen_paths.add(rel_path)
+                continue
+
+        card = parse_media_card(card_path, profile_dir)
+        if card is None:
+            continue
+        seen_paths.add(rel_path)
+
+        if prev is not None:
+            prev_id = int(prev["id"])
+            conn.execute("DELETE FROM media_fts WHERE media_row_id = ?", (prev_id,))
+            conn.execute("DELETE FROM media_assets WHERE id = ?", (prev_id,))
+
+        cur = conn.execute(
+            """
+            INSERT OR REPLACE INTO media_assets (
+                media_id, card_rel_path, asset_rel_path, media_type, sha256,
+                size_bytes, duration_sec, created, source_client, private,
+                title, tags_json, related_json, reason, visual_summary, mtime
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                card.media_id,
+                card.card_rel_path,
+                card.asset_rel_path,
+                card.media_type,
+                card.sha256,
+                card.size_bytes,
+                card.duration_sec,
+                card.created,
+                card.source_client,
+                1 if card.private else 0,
+                card.title,
+                json.dumps(list(card.tags), ensure_ascii=False),
+                json.dumps(list(card.related), ensure_ascii=False),
+                card.reason,
+                card.visual_summary,
+                mtime,
+            ),
+        )
+        row_id = int(cur.lastrowid)
+        searchable = " ".join(
+            part
+            for part in (
+                card.title,
+                card.reason,
+                card.visual_summary,
+                " ".join(card.tags),
+                " ".join(card.related),
+            )
+            if part
+        )
+        seg_text = segment_for_index(searchable)
+        conn.execute(
+            "INSERT INTO media_fts (media_row_id, segmented_text) VALUES (?, ?)",
+            (row_id, seg_text),
+        )
+        changed += 1
+
+    for old_path, old_row in existing_by_path.items():
+        if old_path not in seen_paths:
+            old_id = int(old_row["id"])
+            conn.execute("DELETE FROM media_fts WHERE media_row_id = ?", (old_id,))
+            conn.execute("DELETE FROM media_assets WHERE id = ?", (old_id,))
+            changed += 1
+
+    return changed
+
+
+def reindex_media_only(config: AppConfig) -> int:
+    """仅增量刷新 media_assets + media_fts（写入或删除精选媒体后极速调用）。"""
+    db_path = init_db(config)
+    with connect_db(db_path, immediate=True) as conn:
+        changed = sync_media_index(conn, config)
+        conn.commit()
+    return changed
+
+
 def reindex(config: AppConfig) -> ReindexStats:
     """对当前 profile 执行增量索引，清理已删除笔记并执行事实键收敛。"""
     db_path = init_db(config)
@@ -590,6 +760,7 @@ def reindex(config: AppConfig) -> ReindexStats:
         _ensure_notes_columns(conn)
         _ensure_chunks_columns(conn)
         _ensure_diary_tables(conn)
+        _ensure_media_tables(conn)
         reindex_now_us = int(dt.datetime.now(dt.timezone.utc).timestamp() * 1_000_000)
         existing_rows = conn.execute("SELECT id, path, mtime, hash FROM notes").fetchall()
         existing_by_path: dict[str, sqlite3.Row] = {str(r["path"]): r for r in existing_rows}
@@ -788,6 +959,7 @@ def reindex(config: AppConfig) -> ReindexStats:
             # 而 memory-sync.ps1 每 10 分钟无条件跑一次 reindex（本机实测还会触发两次），
             # 10 小时空跑就能把 WAL 顶到主库体积的 2.3 倍。
             sync_diary_index(conn, config)
+            sync_media_index(conn, config)
             converged = 0
             conn.commit()
             total_notes = int(conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0])
@@ -798,6 +970,7 @@ def reindex(config: AppConfig) -> ReindexStats:
             _resolve_link_targets(conn)
             converged = _converge_fact_keys(conn)
             sync_diary_index(conn, config)
+            sync_media_index(conn, config)
 
             new_rev = current_rev + 1 if (added or updated or deleted or current_rev == 0) else current_rev
             conn.execute(

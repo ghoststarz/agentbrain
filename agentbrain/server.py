@@ -25,8 +25,23 @@ from agentbrain.conflicts import ack_notices, list_pending_notices
 from agentbrain.diary import DiaryGateError, append_diary, read_diary, today_diary_status
 from agentbrain.handoff import read_handoff, upsert_handoff
 from agentbrain.impulse import ImpulseStore, curate_impulses
-from agentbrain.index import NEVER_INDEX_FILES, connect_db, ensure_healthy_index, reindex, touch_sections_access
+from agentbrain.index import (
+    NEVER_INDEX_FILES,
+    connect_db,
+    ensure_healthy_index,
+    reindex,
+    reindex_media_only,
+    touch_sections_access,
+)
 from agentbrain.links import normalize_note_title, upsert_page_section
+from agentbrain.media import (
+    MediaError,
+    MediaQuotaError,
+    MediaUnsupportedError,
+    delete_media as _delete_media_file,
+    get_media_stats,
+    save_media as _save_media_file,
+)
 from agentbrain.parse import normalize_section_key, normalize_trigger_order, parse_note, split_frontmatter
 from agentbrain.proactive_apply import (
     BatchValidationError,
@@ -41,7 +56,7 @@ from agentbrain.render import (
     render_boot,
     render_delta,
 )
-from agentbrain.retrieve import filter_hits_for_inject, search_notes
+from agentbrain.retrieve import filter_hits_for_inject, search_media as _retrieve_search_media, search_notes
 
 try:
     from agentbrain.focus_guard import should_recall_diary
@@ -382,6 +397,7 @@ class BrokerService:
             "code_fingerprint": _CODE_FINGERPRINT,
             "config_mtime": self._config_mtime(),
             "soul_drift": self._check_soul_drift(),
+            "media": get_media_stats(self.config),
         }
 
     def authenticate(self, auth_header: str | None) -> AuthIdentity:
@@ -661,6 +677,152 @@ class BrokerService:
         result["diary_hits"] = hits
         return decision_prefix, len(hits)
 
+    def _maybe_attach_media_hits(
+        self,
+        result: dict[str, Any],
+        *,
+        query: str,
+        include_media: str,
+        can_casual: bool,
+    ) -> None:
+        """按 include_media 策略附带精选多模态记忆命中（物理隔离，不混入主 hits）。"""
+        if not self.config.memory.media.enabled:
+            return
+        if include_media not in ("auto", "always"):
+            return
+        min_score = (
+            float(self.config.memory.media.inject_min_score)
+            if include_media == "auto"
+            else 0.0
+        )
+        max_chars = int(self.config.memory.media.inject_max_chars or 400)
+        if max_chars <= 0:
+            return
+        try:
+            res = _retrieve_search_media(
+                self.config,
+                query,
+                k=2,
+                can_casual=can_casual,
+                min_score=min_score,
+                max_chars=max_chars,
+            )
+            hits = list(res.get("hits") or []) if isinstance(res, dict) else []
+        except Exception as exc:  # noqa: BLE001 —— fail-open
+            _logger.debug("search_media failed during /v1/search (ignored): %s", exc)
+            hits = []
+        if hits:
+            result["media_hits"] = hits
+
+    def save_media(
+        self,
+        payload: dict[str, Any],
+        *,
+        identity: AuthIdentity,
+    ) -> dict[str, Any]:
+        """POST /v1/media/save 与 MCP media_save 共享入口。"""
+        title = str(payload.get("title") or "").strip()
+        reason = str(payload.get("reason") or "").strip()
+        visual_summary = str(payload.get("visual_summary") or "").strip()
+        source_path = payload.get("source_path")
+        source_base64 = payload.get("source_base64")
+        source_filename = payload.get("source_filename")
+        media_type = str(payload.get("media_type") or "auto").strip().lower()
+        tags = _parse_str_list(payload.get("tags")) if payload.get("tags") is not None else []
+        related = _parse_str_list(payload.get("related")) if payload.get("related") is not None else []
+        private = bool(payload.get("private", False))
+        force = bool(payload.get("force", False))
+
+        clip_start: float | None = None
+        if payload.get("clip_start") is not None and str(payload.get("clip_start")).strip() != "":
+            try:
+                clip_start = float(payload["clip_start"])
+            except (TypeError, ValueError) as exc:
+                raise ServiceError(400, "invalid_request", f"clip_start must be float: {exc}") from exc
+        clip_duration: float | None = None
+        if payload.get("clip_duration") is not None and str(payload.get("clip_duration")).strip() != "":
+            try:
+                clip_duration = float(payload["clip_duration"])
+            except (TypeError, ValueError) as exc:
+                raise ServiceError(400, "invalid_request", f"clip_duration must be float: {exc}") from exc
+
+        try:
+            with self._write_lock, self._cross_process_write_lock():
+                res = _save_media_file(
+                    self.config,
+                    title=title,
+                    reason=reason,
+                    visual_summary=visual_summary,
+                    source_path=str(source_path) if source_path is not None else None,
+                    source_base64=str(source_base64) if source_base64 is not None else None,
+                    source_filename=str(source_filename) if source_filename is not None else None,
+                    media_type=media_type,
+                    clip_start=clip_start,
+                    clip_duration=clip_duration,
+                    tags=tags,
+                    related=related,
+                    private=private,
+                    source_client=display_client_id(identity.client_id),
+                    force=force,
+                )
+                reindex_media_only(self.config)
+            return res
+        except MediaQuotaError as exc:
+            raise ServiceError(429, "quota_exceeded", str(exc)) from exc
+        except MediaUnsupportedError as exc:
+            raise ServiceError(415, "unsupported_media", str(exc)) from exc
+        except MediaError as exc:
+            raise ServiceError(400, "invalid_request", str(exc)) from exc
+
+    def search_media(
+        self,
+        payload: dict[str, Any],
+        *,
+        can_casual: bool = False,
+    ) -> dict[str, Any]:
+        """POST /v1/media/search 与 MCP media_search 共享入口。"""
+        query = str(payload.get("query") or "").strip()
+        media_type = payload.get("media_type")
+        try:
+            k = int(payload.get("k", 5))
+            min_score = float(payload.get("min_score", 0.0))
+        except (TypeError, ValueError) as exc:
+            raise ServiceError(400, "invalid_request", f"invalid media search parameter: {exc}") from exc
+        max_chars_raw = payload.get("max_chars")
+        max_chars = int(max_chars_raw) if max_chars_raw is not None else None
+        return _retrieve_search_media(
+            self.config,
+            query,
+            media_type=str(media_type).strip() if media_type else None,
+            k=k,
+            can_casual=can_casual,
+            min_score=min_score,
+            max_chars=max_chars,
+        )
+
+    def delete_media(
+        self,
+        payload: dict[str, Any],
+        *,
+        identity: AuthIdentity,
+    ) -> dict[str, Any]:
+        """POST /v1/media/delete 与 MCP media_delete 共享入口。"""
+        del identity
+        media_id = str(payload.get("media_id") or "").strip()
+        if not media_id:
+            raise ServiceError(400, "invalid_request", "media_id is required")
+        try:
+            with self._write_lock, self._cross_process_write_lock():
+                res = _delete_media_file(self.config, media_id)
+                reindex_media_only(self.config)
+            return res
+        except MediaError as exc:
+            raise ServiceError(400, "invalid_request", str(exc)) from exc
+
+    def media_stats(self) -> dict[str, Any]:
+        """GET /v1/media/stats：返回精选媒体库统计与当月配额占用。"""
+        return get_media_stats(self.config)
+
     def _read_clean_state_for_persona(self, max_chars: int) -> str:
         """读取并清洗 STATE.md（剥离 frontmatter、HTML 注释、> 已废止、H1、关联/来源）。"""
         entities_dir = self.config.profile_dir / "20_LongTerm" / "Entities"
@@ -879,6 +1041,14 @@ class BrokerService:
                 "invalid_request",
                 f"include_diary must be auto/always/never, got: {include_diary!r}",
             )
+        default_inc_media = "auto" if inject_mode else "never"
+        include_media = str(payload.get("include_media") or default_inc_media).strip().lower()
+        if include_media not in ("auto", "always", "never"):
+            raise ServiceError(
+                400,
+                "invalid_request",
+                f"include_media must be auto/always/never, got: {include_media!r}",
+            )
         channel = str(payload.get("channel") or "").strip()
         mode = str(payload.get("mode") or "").strip()
         raw_types = payload.get("note_types") if payload.get("note_types") is not None else payload.get("types")
@@ -912,6 +1082,12 @@ class BrokerService:
                 include_diary=include_diary,
                 channel=channel,
                 mode=mode,
+                can_casual=can_casual,
+            )
+            self._maybe_attach_media_hits(
+                result,
+                query=query,
+                include_media=include_media,
                 can_casual=can_casual,
             )
             revision = get_current_revision(self.config)
@@ -974,6 +1150,12 @@ class BrokerService:
             include_diary=include_diary,
             channel=channel,
             mode=mode,
+            can_casual=can_casual,
+        )
+        self._maybe_attach_media_hits(
+            result,
+            query=query,
+            include_media=include_media,
             can_casual=can_casual,
         )
         revision = get_current_revision(self.config)
@@ -1639,6 +1821,7 @@ class BrokerService:
             "code_fingerprint": _CODE_FINGERPRINT,
             "config_mtime": self._config_mtime(),
             "soul_drift": self._check_soul_drift(),
+            "media": get_media_stats(self.config),
         }
 
     def _proactive_store(self):
@@ -1997,7 +2180,7 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
         """覆盖标准库默认的 HTML 错误页，确保任何 HTTP 错误都返回 JSON。"""
         self._send_json(code, {"error": message or "http_error", "detail": explain or ""})
 
-    def _read_json_body(self) -> dict[str, Any]:
+    def _read_json_body(self, *, max_bytes: int = 2 * 1024 * 1024) -> dict[str, Any]:
         length_header = self.headers.get("Content-Length")
         if not length_header:
             return {}
@@ -2007,8 +2190,8 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
             raise ServiceError(400, "invalid_request", "invalid Content-Length") from exc
         if length <= 0:
             return {}
-        if length > 2 * 1024 * 1024:
-            raise ServiceError(413, "payload_too_large", "request body exceeds 2MB")
+        if length > max_bytes:
+            raise ServiceError(413, "payload_too_large", f"request body exceeds {max_bytes // (1024 * 1024)}MB")
         raw = self.rfile.read(length)
         try:
             data = json.loads(raw.decode("utf-8"))
@@ -2033,6 +2216,9 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/v1/status":
                 self._send_json(200, svc.status())
                 return
+            if method == "GET" and path == "/v1/media/stats":
+                self._send_json(200, svc.media_stats())
+                return
             if method == "GET" and path == "/v1/review/status":
                 self._send_json(200, svc.review_status())
                 return
@@ -2048,7 +2234,8 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                 return
 
             if method == "POST":
-                payload = self._read_json_body()
+                body_limit = 16 * 1024 * 1024 if path == "/v1/media/save" else 2 * 1024 * 1024
+                payload = self._read_json_body(max_bytes=body_limit)
                 if path == "/v1/boot":
                     self._send_json(200, svc.boot(payload))
                     return
@@ -2060,6 +2247,15 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                     return
                 if path == "/v1/diary/search":
                     self._send_json(200, svc.search_diary(payload, can_casual=identity.can_casual))
+                    return
+                if path == "/v1/media/save":
+                    self._send_json(200, svc.save_media(payload, identity=identity))
+                    return
+                if path == "/v1/media/search":
+                    self._send_json(200, svc.search_media(payload, can_casual=identity.can_casual))
+                    return
+                if path == "/v1/media/delete":
+                    self._send_json(200, svc.delete_media(payload, identity=identity))
                     return
                 if path == "/v1/persona/context":
                     self._send_json(200, svc.persona_context(payload, can_casual=identity.can_casual))
