@@ -118,6 +118,16 @@ class MediaConfig:
     ffmpeg_bin: str = ""
 
 
+@dataclass(frozen=True)
+class ImpulseConfig:
+    """自主聊天念头池与后台发酵配置。"""
+
+    ferment_enabled: bool = True
+    ferment_max_per_cycle: int = 2
+    ferment_daily_cap: int = 10
+    ferment_timeout_s: float = 20.0
+
+
 class ProactiveConfigError(ValueError):
     """主动整理配置格式或安全校验失败（fail-closed）。"""
 
@@ -270,6 +280,7 @@ class MemoryConfig:
     diary_layout: str = "flat"
     proactive: ProactiveConfig = field(default_factory=ProactiveConfig)
     media: MediaConfig = field(default_factory=MediaConfig)
+    impulse: ImpulseConfig = field(default_factory=ImpulseConfig)
 
 
 @dataclass(frozen=True)
@@ -568,6 +579,16 @@ def load_memory_config(
         ffmpeg_bin=expand_portable_path(str(media_raw.get("ffmpeg_bin") or "")),
     )
 
+    impulse_raw = raw.get("impulse") or {}
+    if not isinstance(impulse_raw, dict):
+        raise ProactiveConfigError("memory.yaml 中的 impulse 必须为映射对象")
+    impulse_cfg = ImpulseConfig(
+        ferment_enabled=bool(impulse_raw.get("ferment_enabled", True)),
+        ferment_max_per_cycle=max(0, int(impulse_raw.get("ferment_max_per_cycle", 2))),
+        ferment_daily_cap=max(0, int(impulse_raw.get("ferment_daily_cap", 10))),
+        ferment_timeout_s=max(3.0, float(impulse_raw.get("ferment_timeout_s", 20.0))),
+    )
+
     memory = MemoryConfig(
         schema=int(raw.get("schema", 1)),
         profile=str(raw.get("profile", profile)),
@@ -580,6 +601,7 @@ def load_memory_config(
         diary_layout=diary_layout,
         proactive=proactive,
         media=media_cfg,
+        impulse=impulse_cfg,
     )
     return memory, mem_path
 

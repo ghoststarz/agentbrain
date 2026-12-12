@@ -280,13 +280,233 @@ def test_http_impulse_endpoints_and_focus_guard(tmp_path: Path) -> None:
         assert nxt["user_state"] == "post_work"
         assert nxt["impulse"] is not None
 
-        # 5) 写回反馈
+        # 5) 回传实际发出的正文（反重复镜子）
+        sent_res = _req("POST", "/v1/impulse/sent", {
+            "impulse_id": nxt["impulse"]["id"],
+            "sent_text": "刚忙完是不是脑子都发烫了，先喘口气别盯屏幕了。",
+        })
+        assert sent_res["ok"] is True
+
+        # 6) 写回反馈（双维权重 + replied_deep 反哺共同线索）
         fb = _req("POST", "/v1/impulse/feedback", {
             "impulse_id": nxt["impulse"]["id"],
             "outcome": "replied_deep",
             "note": "聊了五轮",
+            "thread_seed": {"title": "模拟经营数值曲线", "summary": "刚才聊到中后期经济膨胀怎么压住"},
         })
-        assert fb["ok"] is True and fb["new_weight"] > 1.0
+        assert fb["ok"] is True and fb["new_weight"] > 1.0 and fb["new_opener_weight"] > 1.0
+        assert fb.get("seeded_thread", {}).get("source") == "conversation"
+
+        # 7) 再拉池子快照，验证反重复镜子和双维权重透出
+        pool2 = _req("GET", "/v1/impulse/pool?limit=10")
+        assert pool2["recent_sent_texts"]
+        assert "脑子都发烫了" in pool2["recent_sent_texts"][0]
+        assert pool2["opener_weights"]
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_schema_migration_from_legacy_db(tmp_path: Path) -> None:
+    """旧库缺少 opener_mode 等新列时，ImpulseStore 应幂等迁移且旧卡片可兜底调度。"""
+    import sqlite3
+
+    db_path = tmp_path / "legacy_impulse.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE impulse_pool (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            topic_type TEXT NOT NULL,
+            title TEXT NOT NULL,
+            grounding TEXT NOT NULL,
+            context_bundle_json TEXT NOT NULL,
+            salience REAL NOT NULL DEFAULT 0.6,
+            trigger_hint TEXT NOT NULL DEFAULT 'any',
+            dedupe_hash TEXT NOT NULL,
+            requires_casual INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at_us INTEGER NOT NULL,
+            expires_at_us INTEGER NOT NULL,
+            dispatched_at_us INTEGER,
+            dispatched_channel TEXT,
+            feedback_at_us INTEGER,
+            feedback_note TEXT
+        );
+        CREATE TABLE ongoing_threads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            slug TEXT UNIQUE NOT NULL,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            stage TEXT NOT NULL DEFAULT 'active',
+            source TEXT NOT NULL DEFAULT 'state',
+            mention_count INTEGER NOT NULL DEFAULT 0,
+            last_mentioned_us INTEGER NOT NULL DEFAULT 0,
+            created_at_us INTEGER NOT NULL,
+            updated_at_us INTEGER NOT NULL
+        );
+        CREATE TABLE topic_feedback (
+            topic_type TEXT PRIMARY KEY,
+            weight REAL NOT NULL DEFAULT 1.0,
+            positive_count INTEGER NOT NULL DEFAULT 0,
+            neutral_count INTEGER NOT NULL DEFAULT 0,
+            negative_count INTEGER NOT NULL DEFAULT 0,
+            last_dispatched_us INTEGER NOT NULL DEFAULT 0,
+            last_feedback_us INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+    now_utc = dt.datetime(2026, 12, 12, 6, 0, tzinfo=dt.timezone.utc)
+    now_us = int(now_utc.timestamp() * 1_000_000)
+    conn.execute(
+        "INSERT INTO impulse_pool (topic_type, title, grounding, context_bundle_json, salience, "
+        "trigger_hint, dedupe_hash, requires_casual, status, created_at_us, expires_at_us) "
+        "VALUES ('daily_detail', '旧卡标题', 'diary:old:1', '{\"summary\":\"旧卡摘要\"}', 0.8, "
+        "'any', 'oldhash1', 0, 'pending', ?, ?)",
+        (now_us, now_us + 86400 * 1_000_000),
+    )
+    conn.commit()
+    conn.close()
+
+    store = ImpulseStore(db_path, clock=ManualClock(now_utc))
+    picked = store.pick_next(channel="onebot:1", claim=True, now_utc=now_utc)
+    assert picked is not None
+    assert picked["opener_mode"] == "micro_moment"
+    assert picked["opener_category"] == "B_daily"
+    assert picked["length_hint"]
+
+
+def test_opener_mode_dual_cooldown_and_state_adaptation(tmp_path: Path) -> None:
+    """验证 13 种 opener_mode 的双维冷却与 post_work / 深夜状态适配。"""
+    from agentbrain.impulse import OPENER_MODES
+
+    assert len(OPENER_MODES) == 13
+    cfg, _ = _build_env(tmp_path)
+    # 本地时间 14:00（UTC 06:00 +8）
+    day_utc = dt.datetime(2026, 12, 12, 6, 0, tzinfo=dt.timezone.utc)
+    store = ImpulseStore.from_app_config(cfg, clock=ManualClock(day_utc))
+
+    # 放入两张不同 topic_type，一个是深沉随想，一个是轻戳
+    id_deep = store.enqueue_impulse(
+        topic_type="memory_echo",
+        title="旧事随想",
+        grounding="g:deep",
+        context_bundle={"summary": "一段深沉随想"},
+        salience=0.85,
+        opener_mode="quiet_musing",
+        now_utc=day_utc,
+    )
+    id_poke = store.enqueue_impulse(
+        topic_type="freeform",
+        title="轻松吐槽",
+        grounding="g:poke",
+        context_bundle={"summary": "轻松戳一下"},
+        salience=0.72,
+        opener_mode="playful_poke",
+        now_utc=day_utc,
+    )
+    assert id_deep and id_poke
+
+    # post_work 状态强压 quiet_musing，抬高 playful_poke
+    picked_pw = store.pick_next(channel="onebot:1", user_state="post_work", claim=False, now_utc=day_utc)
+    assert picked_pw is not None and picked_pw["id"] == id_poke
+
+    # 实际认领 playful_poke 后，再放入一张同 mode 与一张不同大类（C_relational）
+    store.pick_next(channel="onebot:1", user_state="post_work", claim=True, now_utc=day_utc)
+    store.enqueue_impulse(
+        topic_type="daily_detail",
+        title="再来一个轻戳",
+        grounding="g:poke2",
+        context_bundle={"summary": "轻戳2"},
+        salience=0.85,
+        opener_mode="playful_poke",
+        now_utc=day_utc,
+    )
+    id_check = store.enqueue_impulse(
+        topic_type="light_care",
+        title="轻关心一下",
+        grounding="g:care",
+        context_bundle={"summary": "轻关心"},
+        salience=0.75,
+        opener_mode="gentle_check",
+        now_utc=day_utc,
+    )
+    picked_next = store.pick_next(channel="onebot:1", user_state="idle", claim=True, now_utc=day_utc + dt.timedelta(minutes=5))
+    assert picked_next is not None and picked_next["id"] == id_check
+    assert picked_next["score_breakdown"]["opener_diversity"] == 1.15
+
+
+def test_freeform_slots_and_background_fermentation(tmp_path: Path) -> None:
+    """验证无锚点自由槽位、后台 LLM 发酵、ADR-63 第三人称拦截、fail-open 与日配额截断。"""
+    from dataclasses import replace
+    from agentbrain.config import ImpulseConfig
+    from agentbrain.impulse_ferment import ferment_pending_impulses, validate_fermented_payload
+
+    cfg, _ = _build_env(tmp_path)
+    cfg = replace(
+        cfg,
+        memory=replace(
+            cfg.memory,
+            impulse=ImpulseConfig(ferment_enabled=True, ferment_max_per_cycle=2, ferment_daily_cap=2),
+        ),
+    )
+    now_utc = dt.datetime(2026, 12, 12, 6, 0, tzinfo=dt.timezone.utc)
+    store = ImpulseStore.from_app_config(cfg, clock=ManualClock(now_utc))
+
+    # 1) 策展应自动补入 2 张 freeform 自由位（不传 ferment 以单独测发酵）
+    res = curate_impulses(cfg, store, now_utc=now_utc, can_casual=True, ferment=False)
+    assert res["added_by_type"]["freeform"] == 2
+
+    # 2) 校验 ADR-63 拦截第三人称「她」和元噪音
+    assert validate_fermented_payload(
+        {"opener_mode": "half_hook", "spark": "她刚才突然想到一件事想跟你说"},
+        fallback_mode="half_hook",
+        topic_type="freeform",
+    ) is None
+    assert validate_fermented_payload(
+        {"opener_mode": "half_hook", "spark": "触发器提醒我发一条消息"},
+        fallback_mode="half_hook",
+        topic_type="freeform",
+    ) is None
+
+    # 3) Mock 正常发酵 + 日配额截断
+    calls: list[str] = []
+
+    def _mock_ok(_cfg, _sys, user_prompt: str) -> dict:
+        calls.append(user_prompt)
+        return {
+            "opener_mode": "quick_choice",
+            "energy_level": "light",
+            "spark": "刚突然冒出个傻问题，想问问你如果今天多出两小时会干嘛。",
+            "hook_angle": "直接二选一抛出去，别自己替对方答完",
+            "avoid": "不要写小作文",
+        }
+
+    fres1 = ferment_pending_impulses(cfg, store, now_utc=now_utc, model_caller=_mock_ok)
+    assert fres1["fermented"] == 2
+    assert len(calls) == 2
+
+    snap = store.snapshot(allow_casual=True, limit=20, now_utc=now_utc)
+    fermented_cards = [p for p in snap["pending"] if p["is_fermented"]]
+    assert len(fermented_cards) == 2
+    assert fermented_cards[0]["spark"].startswith("刚突然冒出")
+
+    # 达到日配额上限（2）后不再调用模型
+    fres2 = ferment_pending_impulses(cfg, store, now_utc=now_utc, model_caller=_mock_ok)
+    assert fres2["fermented"] == 0 and fres2["skipped_reason"] == "daily_cap_reached"
+    assert len(calls) == 2
+
+    # 4) Fail-open：模型抛错不崩溃
+    cfg_more = replace(
+        cfg,
+        memory=replace(
+            cfg.memory,
+            impulse=ImpulseConfig(ferment_enabled=True, ferment_max_per_cycle=2, ferment_daily_cap=10),
+        ),
+    )
+
+    def _mock_boom(_cfg, _sys, _usr):
+        raise RuntimeError("simulated network timeout")
+
+    fres3 = ferment_pending_impulses(cfg_more, store, now_utc=now_utc, model_caller=_mock_boom)
+    assert fres3["ok"] is True and fres3["fermented"] == 0 and fres3["failed"] >= 1

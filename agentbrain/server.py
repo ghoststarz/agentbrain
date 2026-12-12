@@ -1885,7 +1885,8 @@ class BrokerService:
         )
         curated_info: dict[str, Any] | None = None
         if card is None and auto_curate:
-            curated_info = curate_impulses(self.config, store, can_casual=allow_casual)
+            # 同步补救策展时不做 LLM 发酵，保证 /v1/impulse/next 低延迟返回
+            curated_info = curate_impulses(self.config, store, can_casual=allow_casual, ferment=False)
             card = store.pick_next(
                 channel=channel,
                 user_state=user_state,
@@ -1909,11 +1910,26 @@ class BrokerService:
             out["auto_curated"] = curated_info
         return out
 
+    def impulse_sent(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST /v1/impulse/sent：记录前台实际发出的单条主动消息正文（供反重复镜子即时生效）。"""
+        raw_id = payload.get("impulse_id")
+        sent_text = str(payload.get("sent_text") or "").strip()
+        if raw_id is None or not sent_text:
+            raise ServiceError(400, "invalid_request", "impulse_id and sent_text are required")
+        try:
+            impulse_id = int(raw_id)
+        except (TypeError, ValueError) as exc:
+            raise ServiceError(400, "invalid_request", f"invalid impulse_id: {exc}") from exc
+        return self._impulse_store().record_sent(impulse_id=impulse_id, sent_text=sent_text)
+
     def impulse_feedback(self, payload: dict[str, Any]) -> dict[str, Any]:
         """POST /v1/impulse/feedback：写回互动反馈（replied_deep/replied_brief/ignored/silent）。"""
         raw_id = payload.get("impulse_id")
         outcome = str(payload.get("outcome") or "").strip().lower()
         note = str(payload.get("note") or "").strip()
+        sent_text = str(payload.get("sent_text") or "").strip()
+        raw_seed = payload.get("thread_seed")
+        thread_seed = raw_seed if isinstance(raw_seed, dict) else None
         if raw_id is None or not outcome:
             raise ServiceError(400, "invalid_request", "impulse_id and outcome are required")
         try:
@@ -1925,6 +1941,8 @@ class BrokerService:
                 impulse_id=impulse_id,
                 outcome=outcome,
                 note=note,
+                sent_text=sent_text,
+                thread_seed=thread_seed,
             )
         except ValueError as exc:
             raise ServiceError(400, "invalid_request", str(exc)) from exc
@@ -2265,6 +2283,9 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                     return
                 if path == "/v1/impulse/next":
                     self._send_json(200, svc.impulse_next(payload, can_casual=identity.can_casual))
+                    return
+                if path == "/v1/impulse/sent":
+                    self._send_json(200, svc.impulse_sent(payload))
                     return
                 if path == "/v1/impulse/feedback":
                     self._send_json(200, svc.impulse_feedback(payload))

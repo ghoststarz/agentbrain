@@ -37,7 +37,141 @@ VALID_TOPIC_TYPES = frozenset({
     "daily_detail",
     "box_inbox",
     "light_care",
+    "freeform",
 })
+
+# 4 大类 13 种宽谱系对话发起模式（Opener Mode），与 topic_type 正交
+OPENER_MODES: dict[str, dict[str, str]] = {
+    # A. 轻交互 / 抛球型
+    "quick_choice": {
+        "category": "A_interactive",
+        "label": "二选一 / 站队",
+        "energy_level": "light",
+        "length_hint": "25-65字，单条短消息，轻松抛个小选择或偏心站队",
+        "guidance": "抛个无伤大雅的小选择或偏心站队，不考智商，让对方顺手就能回。",
+    },
+    "half_hook": {
+        "category": "A_interactive",
+        "label": "半截话 / 轻悬念",
+        "energy_level": "light",
+        "length_hint": "15-45字，单条短消息，只抛引子留半句",
+        "guidance": "只抛引子或奇怪小发现，故意留半句等对方问，绝不把话说满。",
+    },
+    "casual_ask": {
+        "category": "A_interactive",
+        "label": "随口一问",
+        "energy_level": "light",
+        "length_hint": "20-55字，单条短消息，一句话直问",
+        "guidance": "对对方的小习惯、口味或一直想问没问的小事，随口直问一句。",
+    },
+    "playful_poke": {
+        "category": "A_interactive",
+        "label": "轻戳 / 逗趣吐槽",
+        "energy_level": "light",
+        "length_hint": "15-45字，单条短消息，轻松逗一下",
+        "guidance": "带点小狡黠或轻微傲娇地戳一下、调侃共同小事，话尾藏笑意。",
+    },
+    "mini_game": {
+        "category": "A_interactive",
+        "label": "脑洞接龙 / 怪假设",
+        "energy_level": "medium",
+        "length_hint": "30-70字，单条短消息，抛个荒诞小前提",
+        "guidance": "抛一个荒诞或好玩的“如果……”前提，拉对方一起胡说八道。",
+    },
+    # B. 日常感 / 在场型
+    "micro_moment": {
+        "category": "B_daily",
+        "label": "一句话微日常",
+        "energy_level": "light",
+        "length_hint": "15-40字，单条短消息，极短画面，绝不升华",
+        "guidance": "极短的感官细节、小糊涂或当下瞬间画面，说完就停，绝不升华总结。",
+    },
+    "weird_thought": {
+        "category": "B_daily",
+        "label": "突然的怪念头",
+        "energy_level": "light",
+        "length_hint": "25-60字，单条短消息，随口丢个怪联想",
+        "guidance": "无需绑定历史记忆，纯粹一个奇怪的冷联想或琢磨不明白的小问题。",
+    },
+    "life_spark": {
+        "category": "B_daily",
+        "label": "小念头 / 想做的小事",
+        "energy_level": "medium",
+        "length_hint": "25-65字，单条短消息，随口畅想一件小事",
+        "guidance": "冒出一个小愿望、小计划，或拉对方顺嘴畅想一件没做过的小事。",
+    },
+    # C. 关系线 / 连续剧型
+    "callback_riff": {
+        "category": "C_relational",
+        "label": "旧梗返场 / 续聊",
+        "energy_level": "medium",
+        "length_hint": "25-65字，单条短消息，自然续上旧梗",
+        "guidance": "禁止说“我记得N天前…”，像真人一样顺着老梗或未完话题自然补一句。",
+    },
+    "gentle_check": {
+        "category": "C_relational",
+        "label": "轻关心 / 贴近状态",
+        "energy_level": "light",
+        "length_hint": "15-45字，单条短消息，极轻在场感",
+        "guidance": "不查岗、不提工作清单、禁客服关怀套话，极轻地递一句在场感。",
+    },
+    "shared_wonder": {
+        "category": "C_relational",
+        "label": "分享好玩角度",
+        "energy_level": "medium",
+        "length_hint": "35-85字，单条短消息，分享一个有趣切口",
+        "guidance": "分享一个自己琢磨到的有趣视角或发现，带个人反应，不是摘要播报。",
+    },
+    # D. 走心 / 慢节奏型
+    "quiet_musing": {
+        "category": "D_reflective",
+        "label": "轻度随想 / 微诗意",
+        "energy_level": "deep",
+        "length_hint": "45-100字，单条短消息，不超过3句，禁抒情小作文",
+        "guidance": "保留带微凉余韵的碎念，轻巧收住，不要写成工整段落或人生哲理。",
+    },
+    "honest_confess": {
+        "category": "D_reflective",
+        "label": "直球小情绪",
+        "energy_level": "medium",
+        "length_hint": "20-55字，单条短消息，真诚轻巧不绕弯",
+        "guidance": "不绕弯子说一句真实小感受（如突然想找人说话、承认刚才走神），真诚轻巧。",
+    },
+}
+
+VALID_OPENER_MODES = frozenset(OPENER_MODES.keys())
+VALID_ENERGY_LEVELS = frozenset({"light", "medium", "deep"})
+
+_DEFAULT_MODE_BY_TOPIC: dict[str, str] = {
+    "cross_channel": "callback_riff",
+    "memory_echo": "callback_riff",
+    "ongoing_thread": "life_spark",
+    "daily_detail": "micro_moment",
+    "box_inbox": "half_hook",
+    "light_care": "gentle_check",
+    "freeform": "weird_thought",
+}
+
+_FREEFORM_CANDIDATE_MODES: tuple[str, ...] = (
+    "quick_choice",
+    "half_hook",
+    "playful_poke",
+    "mini_game",
+    "micro_moment",
+    "weird_thought",
+    "life_spark",
+    "casual_ask",
+    "honest_confess",
+)
+
+
+def resolve_opener_meta(opener_mode: str | None, topic_type: str = "daily_detail") -> tuple[str, dict[str, str]]:
+    """规范化 opener_mode；缺失或未知时按 topic_type 默认兜底。"""
+    raw = str(opener_mode or "").strip()
+    if raw in OPENER_MODES:
+        return raw, OPENER_MODES[raw]
+    fallback = _DEFAULT_MODE_BY_TOPIC.get(str(topic_type or ""), "micro_moment")
+    return fallback, OPENER_MODES[fallback]
 
 VALID_FEEDBACK_OUTCOMES = frozenset({
     "replied_deep",
@@ -76,7 +210,12 @@ CREATE TABLE IF NOT EXISTS impulse_pool (
     dispatched_at_us INTEGER,
     dispatched_channel TEXT,
     feedback_at_us INTEGER,
-    feedback_note TEXT
+    feedback_note TEXT,
+    opener_mode TEXT NOT NULL DEFAULT '',
+    opener_category TEXT NOT NULL DEFAULT '',
+    energy_level TEXT NOT NULL DEFAULT 'light',
+    fermented_at_us INTEGER,
+    dispatched_text TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_impulse_status_exp
@@ -104,6 +243,16 @@ CREATE INDEX IF NOT EXISTS idx_threads_stage_updated
 
 CREATE TABLE IF NOT EXISTS topic_feedback (
     topic_type TEXT PRIMARY KEY,
+    weight REAL NOT NULL DEFAULT 1.0,
+    positive_count INTEGER NOT NULL DEFAULT 0,
+    neutral_count INTEGER NOT NULL DEFAULT 0,
+    negative_count INTEGER NOT NULL DEFAULT 0,
+    last_dispatched_us INTEGER NOT NULL DEFAULT 0,
+    last_feedback_us INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS opener_feedback (
+    opener_mode TEXT PRIMARY KEY,
     weight REAL NOT NULL DEFAULT 1.0,
     positive_count INTEGER NOT NULL DEFAULT 0,
     neutral_count INTEGER NOT NULL DEFAULT 0,
@@ -273,6 +422,21 @@ class ImpulseStore:
         with self._connect(immediate=True) as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(IMPULSE_SCHEMA_SQL)
+            # 幂等迁移旧库：补齐新增列
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(impulse_pool)").fetchall()
+            }
+            migrations = (
+                ("opener_mode", "TEXT NOT NULL DEFAULT ''"),
+                ("opener_category", "TEXT NOT NULL DEFAULT ''"),
+                ("energy_level", "TEXT NOT NULL DEFAULT 'light'"),
+                ("fermented_at_us", "INTEGER"),
+                ("dispatched_text", "TEXT NOT NULL DEFAULT ''"),
+            )
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE impulse_pool ADD COLUMN {col_name} {col_def}")
 
     def _now_us(self, now_utc: dt.datetime | None = None) -> int:
         return dt_to_us(ensure_utc(now_utc or self.clock.now_utc()))
@@ -301,6 +465,8 @@ class ImpulseStore:
         ttl_hours: float = 36.0,
         requires_casual: bool = False,
         dedupe_window_days: int = 7,
+        opener_mode: str = "",
+        energy_level: str = "",
         now_utc: dt.datetime | None = None,
     ) -> int | None:
         """去重入池；若 7 天内已有相同指纹或相同 grounding 的卡片，返回 None。"""
@@ -309,6 +475,14 @@ class ImpulseStore:
         clean_title = _clean_snippet(title, 80)
         if not clean_title:
             return None
+
+        resolved_mode, meta = resolve_opener_meta(opener_mode, topic_type)
+        resolved_category = meta["category"]
+        resolved_energy = (
+            energy_level.strip().lower()
+            if str(energy_level or "").strip().lower() in VALID_ENERGY_LEVELS
+            else meta["energy_level"]
+        )
 
         now_us = self._now_us(now_utc)
         expires_us = now_us + int(max(1.0, ttl_hours) * 3600 * 1_000_000)
@@ -334,8 +508,9 @@ class ImpulseStore:
                 INSERT INTO impulse_pool (
                     topic_type, title, grounding, context_bundle_json,
                     salience, trigger_hint, dedupe_hash, requires_casual,
-                    status, created_at_us, expires_at_us
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                    status, created_at_us, expires_at_us,
+                    opener_mode, opener_category, energy_level
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
                 """,
                 (
                     topic_type,
@@ -348,6 +523,9 @@ class ImpulseStore:
                     1 if requires_casual else 0,
                     now_us,
                     expires_us,
+                    resolved_mode,
+                    resolved_category,
+                    resolved_energy,
                 ),
             )
             return int(cur.lastrowid or 0)
@@ -419,11 +597,15 @@ class ImpulseStore:
                 ).fetchall()
             return [dict(r) for r in rows]
 
-    # ── 话题反馈权重与多样性调度 ────────────────────────────────────────────────
+    # ── 话题与发起模式双维反馈权重、防重调度 ────────────────────────────────────
 
     def _get_topic_weights(self, conn: sqlite3.Connection) -> dict[str, float]:
         rows = conn.execute("SELECT topic_type, weight FROM topic_feedback").fetchall()
         return {str(r["topic_type"]): float(r["weight"]) for r in rows}
+
+    def _get_opener_weights(self, conn: sqlite3.Connection) -> dict[str, float]:
+        rows = conn.execute("SELECT opener_mode, weight FROM opener_feedback").fetchall()
+        return {str(r["opener_mode"]): float(r["weight"]) for r in rows}
 
     def _recent_dispatched_types(self, conn: sqlite3.Connection, limit: int = 3) -> list[str]:
         rows = conn.execute(
@@ -438,6 +620,187 @@ class ImpulseStore:
         ).fetchall()
         return [str(r["topic_type"]) for r in rows]
 
+    def _recent_dispatched_modes(
+        self,
+        conn: sqlite3.Connection,
+        limit: int = 4,
+    ) -> list[tuple[str, str]]:
+        rows = conn.execute(
+            """
+            SELECT topic_type, opener_mode, opener_category FROM impulse_pool
+            WHERE status IN ('dispatched', 'replied_deep', 'replied_brief', 'ignored')
+              AND dispatched_at_us IS NOT NULL
+            ORDER BY dispatched_at_us DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        out: list[tuple[str, str]] = []
+        for r in rows:
+            mode, meta = resolve_opener_meta(r["opener_mode"], str(r["topic_type"] or ""))
+            cat = str(r["opener_category"] or "") or meta["category"]
+            out.append((mode, cat))
+        return out
+
+    def _recent_sent_texts_conn(self, conn: sqlite3.Connection, limit: int = 3) -> list[str]:
+        rows = conn.execute(
+            """
+            SELECT dispatched_text FROM impulse_pool
+            WHERE dispatched_text IS NOT NULL AND TRIM(dispatched_text) != ''
+              AND status IN ('dispatched', 'replied_deep', 'replied_brief', 'ignored')
+            ORDER BY dispatched_at_us DESC, id DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [str(r["dispatched_text"]).strip() for r in rows if str(r["dispatched_text"] or "").strip()]
+
+    def recent_sent_texts(self, limit: int = 3) -> list[str]:
+        """返回最近实际发出的单条主动消息正文（供反重复镜子使用）。"""
+        with self._connect() as conn:
+            return self._recent_sent_texts_conn(conn, limit=limit)
+
+    def recent_dispatched_modes(self, limit: int = 4) -> list[tuple[str, str]]:
+        """返回最近发出的 (opener_mode, opener_category) 列表。"""
+        with self._connect() as conn:
+            return self._recent_dispatched_modes(conn, limit=limit)
+
+    def record_sent(
+        self,
+        *,
+        impulse_id: int,
+        sent_text: str,
+        now_utc: dt.datetime | None = None,
+    ) -> dict[str, Any]:
+        """记录前台实际发出的单条消息正文（150s 确认非 NO_REPLY 后立刻落盘）。"""
+        clean = _clean_snippet(sent_text, 240)
+        if not clean:
+            return {"ok": False, "error": "empty_sent_text", "impulse_id": int(impulse_id)}
+        now_us = self._now_us(now_utc)
+        with self._connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT id, dispatched_at_us FROM impulse_pool WHERE id = ?",
+                (int(impulse_id),),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "error": "not_found", "impulse_id": int(impulse_id)}
+            conn.execute(
+                """
+                UPDATE impulse_pool
+                SET dispatched_text = ?,
+                    dispatched_at_us = COALESCE(dispatched_at_us, ?)
+                WHERE id = ?
+                """,
+                (clean, now_us, int(impulse_id)),
+            )
+            return {"ok": True, "impulse_id": int(impulse_id), "sent_text": clean}
+
+    def list_unfermented_pending(
+        self,
+        *,
+        limit: int = 2,
+        now_utc: dt.datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """列出高分未发酵的 pending 卡片（供后台发酵模块消费）。"""
+        now_us = self._now_us(now_utc)
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM impulse_pool
+                WHERE status = 'pending'
+                  AND expires_at_us > ?
+                  AND fermented_at_us IS NULL
+                ORDER BY salience DESC, created_at_us DESC
+                LIMIT ?
+                """,
+                (now_us, max(1, int(limit))),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                try:
+                    bundle = json.loads(str(r["context_bundle_json"] or "{}"))
+                except json.JSONDecodeError:
+                    bundle = {}
+                mode, meta = resolve_opener_meta(r["opener_mode"], str(r["topic_type"] or ""))
+                out.append({
+                    "id": int(r["id"]),
+                    "topic_type": str(r["topic_type"]),
+                    "title": str(r["title"]),
+                    "grounding": str(r["grounding"]),
+                    "context_bundle": bundle,
+                    "salience": float(r["salience"]),
+                    "trigger_hint": str(r["trigger_hint"]),
+                    "opener_mode": mode,
+                    "opener_category": str(r["opener_category"] or "") or meta["category"],
+                    "energy_level": str(r["energy_level"] or "") or meta["energy_level"],
+                })
+            return out
+
+    def count_fermented_today(self, *, now_utc: dt.datetime | None = None) -> int:
+        """统计本机今日已完成发酵的卡片数（用于日配额硬顶）。"""
+        now_dt = ensure_utc(now_utc or self.clock.now_utc())
+        local_now = now_dt.astimezone()
+        start_local = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        start_us = dt_to_us(start_local.astimezone(dt.timezone.utc))
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM impulse_pool WHERE fermented_at_us >= ?",
+                (start_us,),
+            ).fetchone()
+            return int(row["cnt"] or 0) if row is not None else 0
+
+    def apply_fermentation(
+        self,
+        *,
+        impulse_id: int,
+        opener_mode: str,
+        energy_level: str,
+        fermented: dict[str, Any],
+        now_utc: dt.datetime | None = None,
+    ) -> bool:
+        """把后台发酵产物写回 impulse_pool 与 context_bundle_json。"""
+        now_us = self._now_us(now_utc)
+        with self._connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT topic_type, context_bundle_json FROM impulse_pool WHERE id = ?",
+                (int(impulse_id),),
+            ).fetchone()
+            if row is None:
+                return False
+            resolved_mode, meta = resolve_opener_meta(opener_mode, str(row["topic_type"] or ""))
+            resolved_energy = (
+                energy_level.strip().lower()
+                if str(energy_level or "").strip().lower() in VALID_ENERGY_LEVELS
+                else meta["energy_level"]
+            )
+            try:
+                bundle = json.loads(str(row["context_bundle_json"] or "{}"))
+                if not isinstance(bundle, dict):
+                    bundle = {}
+            except json.JSONDecodeError:
+                bundle = {}
+            bundle["fermented"] = dict(fermented)
+            conn.execute(
+                """
+                UPDATE impulse_pool
+                SET opener_mode = ?,
+                    opener_category = ?,
+                    energy_level = ?,
+                    fermented_at_us = ?,
+                    context_bundle_json = ?
+                WHERE id = ?
+                """,
+                (
+                    resolved_mode,
+                    meta["category"],
+                    resolved_energy,
+                    now_us,
+                    json.dumps(bundle, ensure_ascii=False),
+                    int(impulse_id),
+                ),
+            )
+            return True
+
     def _score_candidate(
         self,
         row: sqlite3.Row,
@@ -446,19 +809,39 @@ class ImpulseStore:
         local_hour: int,
         user_state: str,
         weights: dict[str, float],
+        opener_weights: dict[str, float],
         recent_types: list[str],
+        recent_modes: list[tuple[str, str]],
     ) -> tuple[float, dict[str, float]]:
         topic_type = str(row["topic_type"])
         salience = float(row["salience"])
         type_weight = weights.get(topic_type, 1.0)
+        opener_mode, meta = resolve_opener_meta(row["opener_mode"], topic_type)
+        opener_category = str(row["opener_category"] or "") or meta["category"]
+        energy_level = str(row["energy_level"] or "") or meta["energy_level"]
+        opener_weight = opener_weights.get(opener_mode, 1.0)
 
-        # 机械防窄冷却：刚发过的同类大幅降权，最近 3 次没发过的加权鼓励多样化
+        # 维度 1：topic_type 机械防窄冷却
         if recent_types and recent_types[0] == topic_type:
             diversity_penalty = 0.20
         elif topic_type in recent_types:
             diversity_penalty = 0.50
         else:
             diversity_penalty = 1.15
+
+        # 维度 2：opener_mode 与大类双维防重冷却（窗口 4）
+        recent_mode_names = [m for m, _c in recent_modes]
+        recent_cats = [c for _m, c in recent_modes]
+        if recent_mode_names and recent_mode_names[0] == opener_mode:
+            opener_diversity = 0.15
+        elif opener_mode in recent_mode_names:
+            opener_diversity = 0.45
+        elif opener_category in recent_cats[:2]:
+            opener_diversity = 0.70
+        elif opener_category not in recent_cats:
+            opener_diversity = 1.15
+        else:
+            opener_diversity = 1.0
 
         # 时效新鲜度
         created_us = int(row["created_at_us"])
@@ -467,19 +850,47 @@ class ImpulseStore:
         remaining_ratio = max(0.0, min(1.0, (expires_us - now_us) / span))
         freshness = 0.75 + 0.25 * remaining_ratio
 
-        # 时段与用户状态匹配
+        # 时段与用户状态适配矩阵
         hint = str(row["trigger_hint"] or "any").lower()
         period_bonus = 1.0
         if user_state and user_state != "any" and hint == user_state:
-            period_bonus = 1.20
+            period_bonus *= 1.15
         elif hint == "evening" and (19 <= local_hour <= 23):
-            period_bonus = 1.15
+            period_bonus *= 1.10
 
-        score = round(salience * type_weight * diversity_penalty * freshness * period_bonus, 4)
+        if user_state == "post_work":
+            if energy_level == "deep" or opener_mode in ("mini_game", "casual_ask"):
+                period_bonus *= 0.30
+            elif opener_mode in ("gentle_check", "playful_poke", "micro_moment"):
+                period_bonus *= 1.25
+        else:
+            if local_hour >= 22 or local_hour < 2:
+                if opener_category == "D_reflective" or opener_mode == "weird_thought":
+                    period_bonus *= 1.20
+                elif opener_mode == "mini_game":
+                    period_bonus *= 0.65
+            elif 9 <= local_hour < 19:
+                if opener_mode == "quiet_musing":
+                    period_bonus *= 0.35
+                elif opener_category in ("A_interactive", "B_daily"):
+                    period_bonus *= 1.12
+
+        score = round(
+            salience
+            * type_weight
+            * opener_weight
+            * diversity_penalty
+            * opener_diversity
+            * freshness
+            * period_bonus,
+            4,
+        )
         breakdown = {
             "salience": round(salience, 3),
             "type_weight": round(type_weight, 3),
+            "opener_weight": round(opener_weight, 3),
             "diversity_penalty": round(diversity_penalty, 3),
+            "opener_diversity": round(opener_diversity, 3),
             "freshness": round(freshness, 3),
             "period_bonus": round(period_bonus, 3),
         }
@@ -522,7 +933,9 @@ class ImpulseStore:
                 return None
 
             weights = self._get_topic_weights(conn)
+            opener_weights = self._get_opener_weights(conn)
             recent_types = self._recent_dispatched_types(conn, limit=3)
+            recent_modes = self._recent_dispatched_modes(conn, limit=4)
 
             scored: list[tuple[float, dict[str, float], sqlite3.Row]] = []
             for r in rows:
@@ -532,7 +945,9 @@ class ImpulseStore:
                     local_hour=local_hour,
                     user_state=user_state,
                     weights=weights,
+                    opener_weights=opener_weights,
                     recent_types=recent_types,
+                    recent_modes=recent_modes,
                 )
                 if score >= min_score:
                     scored.append((score, breakdown, r))
@@ -545,6 +960,9 @@ class ImpulseStore:
             card_id = int(best_row["id"])
             topic_type = str(best_row["topic_type"])
             grounding = str(best_row["grounding"] or "")
+            opener_mode, meta = resolve_opener_meta(best_row["opener_mode"], topic_type)
+            opener_category = str(best_row["opener_category"] or "") or meta["category"]
+            energy_level = str(best_row["energy_level"] or "") or meta["energy_level"]
 
             if claim:
                 conn.execute(
@@ -563,6 +981,14 @@ class ImpulseStore:
                     """,
                     (topic_type, now_us),
                 )
+                conn.execute(
+                    """
+                    INSERT INTO opener_feedback (opener_mode, weight, last_dispatched_us)
+                    VALUES (?, 1.0, ?)
+                    ON CONFLICT(opener_mode) DO UPDATE SET last_dispatched_us = excluded.last_dispatched_us
+                    """,
+                    (opener_mode, now_us),
+                )
                 if topic_type == "ongoing_thread" and grounding.startswith("thread:"):
                     slug = grounding.split(":", 1)[1]
                     conn.execute(
@@ -576,8 +1002,13 @@ class ImpulseStore:
 
             try:
                 bundle = json.loads(str(best_row["context_bundle_json"] or "{}"))
+                if not isinstance(bundle, dict):
+                    bundle = {}
             except json.JSONDecodeError:
                 bundle = {}
+
+            fermented = bundle.get("fermented") if isinstance(bundle.get("fermented"), dict) else None
+            recent_sent = self._recent_sent_texts_conn(conn, limit=3)
 
             return {
                 "id": card_id,
@@ -587,9 +1018,18 @@ class ImpulseStore:
                 "context_bundle": bundle,
                 "salience": float(best_row["salience"]),
                 "trigger_hint": str(best_row["trigger_hint"]),
+                "opener_mode": opener_mode,
+                "opener_category": opener_category,
+                "opener_label": meta["label"],
+                "energy_level": energy_level,
+                "length_hint": meta["length_hint"],
+                "mode_guidance": meta["guidance"],
+                "fermented": fermented,
+                "recent_sent_texts": recent_sent,
                 "score": best_score,
                 "score_breakdown": best_breakdown,
                 "recent_dispatched_types": recent_types,
+                "recent_dispatched_modes": [m for m, _c in recent_modes],
                 "claimed": claim,
             }
 
@@ -599,31 +1039,46 @@ class ImpulseStore:
         impulse_id: int,
         outcome: str,
         note: str = "",
+        sent_text: str = "",
+        thread_seed: dict[str, Any] | None = None,
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
-        """把真实互动结果写回念头池与话题权重（正反馈涨权、忽略降权、沉默不惩罚）。"""
+        """把真实互动结果写回念头池与双维权重（正反馈涨权、忽略降权、沉默不惩罚）。"""
         if outcome not in VALID_FEEDBACK_OUTCOMES:
             raise ValueError(f"unsupported feedback outcome: {outcome!r}")
         now_us = self._now_us(now_utc)
+        clean_sent = _clean_snippet(sent_text, 240) if sent_text and outcome != "silent" else ""
 
         with self._connect(immediate=True) as conn:
             row = conn.execute(
-                "SELECT id, topic_type, status, grounding FROM impulse_pool WHERE id = ?",
+                "SELECT id, topic_type, opener_mode, status, grounding FROM impulse_pool WHERE id = ?",
                 (int(impulse_id),),
             ).fetchone()
             if row is None:
                 return {"ok": False, "error": "not_found", "impulse_id": impulse_id}
 
             topic_type = str(row["topic_type"])
-            conn.execute(
-                """
-                UPDATE impulse_pool
-                SET status = ?, feedback_at_us = ?, feedback_note = ?
-                WHERE id = ?
-                """,
-                (outcome, now_us, _clean_snippet(note, 200), int(impulse_id)),
-            )
+            opener_mode, _meta = resolve_opener_meta(row["opener_mode"], topic_type)
+            if clean_sent:
+                conn.execute(
+                    """
+                    UPDATE impulse_pool
+                    SET status = ?, feedback_at_us = ?, feedback_note = ?, dispatched_text = ?
+                    WHERE id = ?
+                    """,
+                    (outcome, now_us, _clean_snippet(note, 200), clean_sent, int(impulse_id)),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE impulse_pool
+                    SET status = ?, feedback_at_us = ?, feedback_note = ?
+                    WHERE id = ?
+                    """,
+                    (outcome, now_us, _clean_snippet(note, 200), int(impulse_id)),
+                )
 
+            # 1) 更新 topic_feedback 权重
             fb = conn.execute(
                 "SELECT * FROM topic_feedback WHERE topic_type = ?",
                 (topic_type,),
@@ -637,13 +1092,11 @@ class ImpulseStore:
                 weight = round(min(1.80, weight + 0.12), 4)
                 pos += 1
             elif outcome == "replied_brief":
-                # 轻度向 1.0 靠拢
                 weight = round(weight + (1.0 - weight) * 0.15, 4)
                 neu += 1
             elif outcome == "ignored":
                 weight = round(max(0.35, weight - 0.12), 4)
                 neg += 1
-            # silent: 不惩罚话题权重
 
             conn.execute(
                 """
@@ -660,13 +1113,69 @@ class ImpulseStore:
                 """,
                 (topic_type, weight, pos, neu, neg, now_us),
             )
-            return {
-                "ok": True,
-                "impulse_id": int(impulse_id),
-                "topic_type": topic_type,
-                "outcome": outcome,
-                "new_weight": weight,
-            }
+
+            # 2) 更新 opener_feedback 权重（钳制在 [0.45, 1.65] 保证探索率）
+            ofb = conn.execute(
+                "SELECT * FROM opener_feedback WHERE opener_mode = ?",
+                (opener_mode,),
+            ).fetchone()
+            o_weight = float(ofb["weight"]) if ofb is not None else 1.0
+            o_pos = int(ofb["positive_count"]) if ofb is not None else 0
+            o_neu = int(ofb["neutral_count"]) if ofb is not None else 0
+            o_neg = int(ofb["negative_count"]) if ofb is not None else 0
+
+            if outcome == "replied_deep":
+                o_weight = round(min(1.65, o_weight + 0.10), 4)
+                o_pos += 1
+            elif outcome == "replied_brief":
+                o_weight = round(o_weight + (1.0 - o_weight) * 0.15, 4)
+                o_neu += 1
+            elif outcome == "ignored":
+                o_weight = round(max(0.45, o_weight - 0.10), 4)
+                o_neg += 1
+
+            conn.execute(
+                """
+                INSERT INTO opener_feedback (
+                    opener_mode, weight, positive_count, neutral_count, negative_count,
+                    last_dispatched_us, last_feedback_us
+                ) VALUES (?, ?, ?, ?, ?, 0, ?)
+                ON CONFLICT(opener_mode) DO UPDATE SET
+                    weight = excluded.weight,
+                    positive_count = excluded.positive_count,
+                    neutral_count = excluded.neutral_count,
+                    negative_count = excluded.negative_count,
+                    last_feedback_us = excluded.last_feedback_us
+                """,
+                (opener_mode, o_weight, o_pos, o_neu, o_neg, now_us),
+            )
+
+        # 3) replied_deep 可选反哺共同话题线索（ongoing_threads, source='conversation'）
+        seeded_thread: dict[str, Any] | None = None
+        if outcome == "replied_deep" and isinstance(thread_seed, dict):
+            seed_title = str(thread_seed.get("title") or "").strip()
+            seed_summary = str(thread_seed.get("summary") or seed_title).strip()
+            if len(seed_title) >= 4:
+                seeded_thread = self.upsert_thread(
+                    title=seed_title,
+                    summary=seed_summary,
+                    stage="active",
+                    source="conversation",
+                    now_utc=now_utc,
+                )
+
+        res: dict[str, Any] = {
+            "ok": True,
+            "impulse_id": int(impulse_id),
+            "topic_type": topic_type,
+            "opener_mode": opener_mode,
+            "outcome": outcome,
+            "new_weight": weight,
+            "new_opener_weight": o_weight,
+        }
+        if seeded_thread:
+            res["seeded_thread"] = seeded_thread
+        return res
 
     def snapshot(
         self,
@@ -675,7 +1184,7 @@ class ImpulseStore:
         limit: int = 12,
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
-        """返回当前念头池、活跃线索与反馈权重的透明快照（供 /auto pool 和排障使用）。"""
+        """返回当前念头池、活跃线索与双维反馈权重的透明快照（供 /auto pool 和排障使用）。"""
         self.expire_stale(now_utc=now_utc)
         now_us = self._now_us(now_utc)
         with self._connect() as conn:
@@ -694,7 +1203,7 @@ class ImpulseStore:
                 ).fetchall()
 
             recent_rows = conn.execute(
-                "SELECT id, topic_type, title, status, dispatched_channel, dispatched_at_us "
+                "SELECT id, topic_type, opener_mode, title, status, dispatched_channel, dispatched_at_us "
                 "FROM impulse_pool WHERE dispatched_at_us IS NOT NULL "
                 "ORDER BY dispatched_at_us DESC LIMIT 6"
             ).fetchall()
@@ -706,24 +1215,41 @@ class ImpulseStore:
                     "FROM topic_feedback ORDER BY weight DESC"
                 ).fetchall()
             ]
+            opener_weights = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT opener_mode, weight, positive_count, neutral_count, negative_count "
+                    "FROM opener_feedback ORDER BY weight DESC"
+                ).fetchall()
+            ]
             threads = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT id, slug, title, summary, stage, mention_count, updated_at_us "
+                    "SELECT id, slug, title, summary, stage, source, mention_count, updated_at_us "
                     "FROM ongoing_threads WHERE stage != 'resolved' "
                     "ORDER BY updated_at_us DESC LIMIT 8"
                 ).fetchall()
             ]
+            recent_sent = self._recent_sent_texts_conn(conn, limit=3)
 
             pending: list[dict[str, Any]] = []
             for r in pending_rows:
                 try:
                     bundle = json.loads(str(r["context_bundle_json"] or "{}"))
+                    if not isinstance(bundle, dict):
+                        bundle = {}
                 except json.JSONDecodeError:
                     bundle = {}
+                mode, meta = resolve_opener_meta(r["opener_mode"], str(r["topic_type"] or ""))
+                ferm = bundle.get("fermented") if isinstance(bundle.get("fermented"), dict) else None
                 pending.append({
                     "id": int(r["id"]),
                     "topic_type": str(r["topic_type"]),
+                    "opener_mode": mode,
+                    "opener_category": str(r["opener_category"] or "") or meta["category"],
+                    "energy_level": str(r["energy_level"] or "") or meta["energy_level"],
+                    "is_fermented": bool(r["fermented_at_us"]),
+                    "spark": str((ferm or {}).get("spark") or ""),
                     "title": str(r["title"]),
                     "grounding": str(r["grounding"]),
                     "salience": float(r["salience"]),
@@ -737,8 +1263,10 @@ class ImpulseStore:
                 "pending_count": len(pending),
                 "pending": pending,
                 "recent_dispatched": [dict(r) for r in recent_rows],
+                "recent_sent_texts": recent_sent,
                 "threads": threads,
                 "topic_weights": weights,
+                "opener_weights": opener_weights,
             }
 
 
@@ -1124,14 +1652,72 @@ def _curate_box_and_daily(
     return box_added, daily_added
 
 
+def _curate_freeform_slots(
+    store: ImpulseStore,
+    *,
+    now_utc: dt.datetime,
+    can_casual: bool,
+    target_pending: int = 2,
+) -> int:
+    """补充少量无记忆锚点的自由起兴槽位（freeform），打破“每次开口都在翻旧账”。"""
+    if not can_casual or target_pending <= 0:
+        return 0
+    now_us = dt_to_us(now_utc)
+    with store._connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM impulse_pool "
+            "WHERE topic_type = 'freeform' AND status = 'pending' AND expires_at_us > ?",
+            (now_us,),
+        ).fetchone()
+        existing = int(row["cnt"] or 0) if row is not None else 0
+    need = max(0, target_pending - existing)
+    if need <= 0:
+        return 0
+
+    recent_modes = {m for m, _c in store.recent_dispatched_modes(limit=4)}
+    local_day = now_utc.astimezone().date()
+    day_seed = local_day.toordinal()
+    rotated = list(_FREEFORM_CANDIDATE_MODES[day_seed % len(_FREEFORM_CANDIDATE_MODES):]) + list(
+        _FREEFORM_CANDIDATE_MODES[: day_seed % len(_FREEFORM_CANDIDATE_MODES)]
+    )
+    ordered = [m for m in rotated if m not in recent_modes] + [m for m in rotated if m in recent_modes]
+
+    added = 0
+    for mode in ordered:
+        meta = OPENER_MODES[mode]
+        card_id = store.enqueue_impulse(
+            topic_type="freeform",
+            title=f"自由起兴：{meta['label']}",
+            grounding=f"freeform:{local_day.isoformat()}:{mode}",
+            context_bundle={
+                "summary": f"无须翻旧记忆，直接用「{meta['label']}」的姿态随口起个自然小话头。",
+                "background": [],
+                "is_freeform": True,
+            },
+            salience=0.68,
+            trigger_hint="any",
+            ttl_hours=24.0,
+            requires_casual=True,
+            opener_mode=mode,
+            energy_level=meta["energy_level"],
+            now_utc=now_utc,
+        )
+        if card_id is not None:
+            added += 1
+            if added >= need:
+                break
+    return added
+
+
 def curate_impulses(
     config: AppConfig,
     store: ImpulseStore | None = None,
     *,
     now_utc: dt.datetime | None = None,
     can_casual: bool = True,
+    ferment: bool = True,
 ) -> dict[str, Any]:
-    """执行一次完整的后台静默策展，聚合四条活水源并去重入池。"""
+    """执行一次完整的后台静默策展，聚合活水源并去重入池，随后可选执行轻量后台发酵。"""
     target_store = store or ImpulseStore.from_app_config(config)
     now_dt = ensure_utc(now_utc or target_store.clock.now_utc())
 
@@ -1140,17 +1726,30 @@ def curate_impulses(
     echoes_added = _curate_memory_echoes(config, target_store, now_utc=now_dt, can_casual=can_casual)
     cross_added = _curate_cross_channel_events(config, target_store, now_utc=now_dt, can_casual=can_casual)
     box_added, daily_added = _curate_box_and_daily(config, target_store, now_utc=now_dt, can_casual=can_casual)
+    freeform_added = _curate_freeform_slots(target_store, now_utc=now_dt, can_casual=can_casual)
 
-    total_added = threads_added + echoes_added + cross_added + box_added + daily_added
+    fermented_count = 0
+    if ferment and config.memory.impulse.ferment_enabled:
+        try:
+            from agentbrain.impulse_ferment import ferment_pending_impulses
+
+            fres = ferment_pending_impulses(config, target_store, now_utc=now_dt)
+            fermented_count = int(fres.get("fermented", 0))
+        except Exception:  # noqa: BLE001 —— 发酵严格 fail-open，绝不阻塞策展
+            _LOGGER.debug("impulse fermentation skipped/failed", exc_info=True)
+
+    total_added = threads_added + echoes_added + cross_added + box_added + daily_added + freeform_added
     return {
         "ok": True,
         "expired": expired,
         "added_total": total_added,
+        "fermented": fermented_count,
         "added_by_type": {
             "ongoing_thread": threads_added,
             "memory_echo": echoes_added,
             "cross_channel": cross_added,
             "box_inbox": box_added,
             "daily_detail": daily_added,
+            "freeform": freeform_added,
         },
     }
