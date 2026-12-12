@@ -1004,7 +1004,7 @@ def search_diary(
     eff_max_chars = max(1, int(max_chars))
     eff_min_score = float(min_score)
     clean_ledger = str(ledger or "all").strip().lower()
-    if clean_ledger not in ("all", "public", "private"):
+    if clean_ledger not in ("all", "public", "private", "lifelog"):
         clean_ledger = "all"
     if config.memory.diary_gate and not can_casual:
         clean_ledger = "public"
@@ -1042,7 +1042,7 @@ def search_diary(
 
         where_clauses = ["diary_fts MATCH ?"]
         params: list[Any] = [fts_expr]
-        if clean_ledger in ("public", "private"):
+        if clean_ledger in ("public", "private", "lifelog"):
             where_clauses.append("e.ledger = ?")
             params.append(clean_ledger)
         if min_date_str is not None:

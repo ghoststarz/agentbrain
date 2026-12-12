@@ -945,7 +945,7 @@ def _curate_memory_echoes(
                 salience=0.76 if r["kind"] == "wander" else 0.70,
                 trigger_hint="any",
                 ttl_hours=48.0,
-                requires_casual=(str(r["ledger"]) == "private"),
+                requires_casual=(str(r["ledger"]) in ("private", "lifelog")),
                 now_utc=now_utc,
             )
             if card_id is not None:

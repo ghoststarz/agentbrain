@@ -25,7 +25,9 @@ def _ledger_dir(config: AppConfig, ledger: str) -> Path:
         return config.profile_dir / "30_Diary" / "Public"
     if normalized == "private":
         return config.profile_dir / "30_Diary" / "Private"
-    raise ValueError(f"不支持的 ledger 类型: {ledger!r}（仅支持 public / private）")
+    if normalized == "lifelog":
+        return config.profile_dir / "30_Diary" / "LifeLog"
+    raise ValueError(f"不支持的 ledger 类型: {ledger!r}（仅支持 public / private / lifelog）")
 
 
 def diary_rel_path(config: AppConfig, ledger: str, date_str: str) -> str:
@@ -68,7 +70,7 @@ def normalize_diary_author(raw: str) -> str:
 
 
 def _check_gate(config: AppConfig, ledger: str, *, can_casual: bool = False) -> None:
-    if str(ledger).strip().lower() == "private" and config.memory.diary_gate and not can_casual:
+    if str(ledger).strip().lower() in ("private", "lifelog") and config.memory.diary_gate and not can_casual:
         raise DiaryGateError("private diary gate is enabled")
 
 
@@ -77,6 +79,9 @@ VALID_DIARY_KINDS = frozenset({"daily", "wander"})
 # 避免无署名条目正文以括号开头（如 "(下雨了) 今天心情不错"）时被误吞。
 _DIARY_ENTRY_LINE_RE = re.compile(
     r"^-\s*\[(\d{2}:\d{2}:\d{2})\]\s*(?:\(([A-Za-z][A-Za-z0-9_.:-]{0,31})\))?\s*(.*)$"
+)
+_LIFELOG_ENTRY_LINE_RE = re.compile(
+    r"^-\s*\[(\d{4}-\d{2}-\d{2})\]\s*(?:\(([^)]+)\))?\s*(.+)$"
 )
 _DIARY_DATE_HEADER_RE = re.compile(r"^#\s*(\d{4}-\d{2}-\d{2})\b")
 _DIARY_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -172,6 +177,30 @@ def parse_diary_file_entries(path: Path, ledger: str) -> list[dict[str, Any]]:
                 break
 
     entries: list[dict[str, Any]] = []
+    if clean_ledger == "lifelog":
+        for raw_line in raw_text.splitlines():
+            ml = _LIFELOG_ENTRY_LINE_RE.match(raw_line.strip())
+            if not ml:
+                continue
+            item_date = ml.group(1).strip()
+            slot_label = (ml.group(2) or "").strip()
+            content = ml.group(3).strip()
+            if not content:
+                continue
+            digest_src = f"{item_date}||lifelog|{slot_label}|{content}"
+            text_hash = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:16]
+            entries.append(
+                {
+                    "entry_date": item_date,
+                    "time_hm": "",
+                    "author": slot_label,
+                    "kind": "lifelog",
+                    "content": content,
+                    "text_hash": text_hash,
+                }
+            )
+        return entries
+
     for raw_line in raw_text.splitlines():
         m = _DIARY_ENTRY_LINE_RE.match(raw_line.strip())
         if not m:

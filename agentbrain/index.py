@@ -506,7 +506,7 @@ def sync_diary_index(conn: sqlite3.Connection, config: AppConfig) -> dict[str, i
     deleted_files = 0
     written_entries = 0
 
-    for ledger in ("public", "private"):
+    for ledger in ("public", "private", "lifelog"):
         for file_path in iter_diary_files(config, ledger):
             if file_path.is_symlink():
                 continue
@@ -559,7 +559,12 @@ def reindex_diary_only(
             return stats
         target = Path(file_path)
         norm = target.as_posix().lower()
-        ledger = "private" if "/private/" in norm else "public"
+        if "/lifelog/" in norm:
+            ledger = "lifelog"
+        elif "/private/" in norm:
+            ledger = "private"
+        else:
+            ledger = "public"
         written = reindex_diary_file(conn, config, target, ledger)
         conn.commit()
         return {

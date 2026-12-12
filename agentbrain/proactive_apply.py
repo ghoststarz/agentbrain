@@ -2408,6 +2408,38 @@ def validate_and_apply_batch(
                         skipped_dedupe += 1
                         op_records.append({"op_id": op_id, "op_type": op_type, "status": "skipped_no_change"})
                         continue
+                    # 日常轨迹暗渠（LifeLog）：STATE（不含「现在」）与日常/创意小节被覆盖时，
+                    # 只把真正被删改且日记里未提过的句子沉入 30_Diary/LifeLog/YYYY/MM.md
+                    if existing is not None and scope != "project":
+                        try:
+                            from agentbrain.lifelog import capture_daily_lifelog, is_daily_lifelog_target
+
+                            sec_key_opt = op.get("section_key")
+                            if is_daily_lifelog_target(rel, section_key=sec_key_opt, title=title):
+                                managed_old = _extract_managed_block(existing)
+                                if managed_old:
+                                    _pre, old_secs, _lnk = _parse_managed_sections(managed_old)
+                                    norm_t = normalize_note_title(title)
+                                    old_body_matched = ""
+                                    for s in old_secs:
+                                        if sec_key_opt and s.section_key and s.section_key == sec_key_opt:
+                                            old_body_matched = s.body
+                                            break
+                                        if normalize_note_title(s.heading) == norm_t:
+                                            old_body_matched = s.body
+                                            break
+                                    if old_body_matched:
+                                        capture_daily_lifelog(
+                                            config,
+                                            rel_path=rel,
+                                            section_key=sec_key_opt,
+                                            title=title,
+                                            old_section_body=old_body_matched,
+                                            new_section_body=content,
+                                            event_date=today_str,
+                                        )
+                        except Exception:  # noqa: BLE001
+                            pass
                     target.parent.mkdir(parents=True, exist_ok=True)
                     atomic_write_text(target, rendered)
                     post_write_hashes[rel] = sha256_text(rendered)

@@ -385,6 +385,10 @@ def plan_section_archive(
         file_path = config.profile_dir / Path(note_path)
         if _is_never_archive(file_path):
             continue
+        # 日常与创意页豁免 14 天未引用自动归档（只对工作类小节止胀）
+        stem = file_path.stem
+        if "日常" in stem or "创意" in stem:
+            continue
         first_seen_us = int(row["first_seen_us"] or 0)
         last_ref_us = int(row["last_ref_us"] or 0)
         last_update_us = int(row["last_update_us"] or 0)
