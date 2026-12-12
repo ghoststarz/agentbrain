@@ -755,6 +755,30 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
     def recall_status(self) -> Optional[RecallStatus]:
         return self._last_recall
 
+    def _is_chat_mode_active(self, session_id: str) -> bool:
+        """读取同 profile 下 chat-mode 插件的 state.json（2 秒短缓存），判断当前会话是否开启 /chat。"""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+        hermes_home = str(getattr(self, "_hermes_home", "") or "").strip()
+        if not hermes_home:
+            return False
+        now = time.time()
+        cache = getattr(self, "_chat_mode_cache", None)
+        if isinstance(cache, tuple) and len(cache) == 2 and now - float(cache[0]) < 2.0:
+            return bool(cache[1].get(sid))
+        sessions: dict[str, Any] = {}
+        try:
+            state_file = Path(hermes_home) / "plugin-data" / "chat-mode" / "state.json"
+            if state_file.is_file():
+                raw = json.loads(state_file.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, dict) and isinstance(raw.get("sessions"), dict):
+                    sessions = raw["sessions"]
+        except Exception:
+            sessions = {}
+        self._chat_mode_cache = (now, sessions)
+        return bool(sessions.get(sid))
+
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         self._last_recall = None
         try:
@@ -786,6 +810,8 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
             }
             if effective_session_id:
                 search_payload["session_id"] = effective_session_id
+                if self._is_chat_mode_active(effective_session_id):
+                    search_payload["mode"] = "chat"
             # 单次往返：revision 由 /v1/search 一并返回，不再单独探活
             res = self._http_json("POST", "/v1/search", search_payload, timeout=0.9)
             raw_rev = res.get("revision")

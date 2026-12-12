@@ -758,16 +758,28 @@ def _curate_ongoing_threads(
         raw = slots.get(slot_key, "").strip()
         if not raw or _META_NOISE_RE.search(raw):
             continue
-        # 取首句作为线索标题
-        first_sentence = re.split(r"[。！？\n]", raw, maxsplit=1)[0].strip()
-        if len(first_sentence) >= 6:
-            store.upsert_thread(
-                title=first_sentence,
-                summary=raw,
-                stage="active",
-                source="state",
-                now_utc=now_utc,
-            )
+        if slot_key in ("状态.念头", "状态.想添"):
+            # 念头/想添常并列多条，按句号/分号/换行拆成独立线索（最多 4 条），避免只捞第一句
+            segments = [s.strip(" \t-•—") for s in re.split(r"[。！？；\n]+", raw) if s.strip(" \t-•—")]
+            for seg in segments[:4]:
+                if len(seg) >= 6:
+                    store.upsert_thread(
+                        title=seg,
+                        summary=seg,
+                        stage="active",
+                        source="state",
+                        now_utc=now_utc,
+                    )
+        else:
+            first_sentence = re.split(r"[。！？\n]", raw, maxsplit=1)[0].strip()
+            if len(first_sentence) >= 6:
+                store.upsert_thread(
+                    title=first_sentence,
+                    summary=raw,
+                    stage="active",
+                    source="state",
+                    now_utc=now_utc,
+                )
 
     # 从近 7 天 [wander] 私账孵化新线索
     if can_casual or not config.memory.diary_gate:
@@ -859,7 +871,7 @@ def _curate_memory_echoes(
                     WHERE entry_date >= ? AND entry_date <= ?
                     ORDER BY CASE WHEN kind = 'wander' THEN 0 ELSE 1 END,
                              entry_date DESC, id DESC
-                    LIMIT 24
+                    LIMIT 60
                     """,
                     (min_date, max_date),
                 ).fetchall()
@@ -870,11 +882,13 @@ def _curate_memory_echoes(
                     FROM diary_entries
                     WHERE ledger = 'public' AND entry_date >= ? AND entry_date <= ?
                     ORDER BY entry_date DESC, id DESC
-                    LIMIT 24
+                    LIMIT 60
                     """,
                     (min_date, max_date),
                 ).fetchall()
 
+        # 按年龄分桶（远旧 26–45 天 / 中旧 11–25 天 / 近旧 4–10 天），避免总捞最近 4–6 天的旧事
+        buckets: dict[str, list[tuple[int, sqlite3.Row]]] = {"far": [], "mid": [], "near": []}
         for r in rows:
             body = _clean_snippet(str(r["content"] or ""), 150)
             if len(body) < 12 or _META_NOISE_RE.search(body):
@@ -884,6 +898,32 @@ def _curate_memory_echoes(
                 age_days = max(1, (local_today - dt.date.fromisoformat(entry_date)).days)
             except ValueError:
                 age_days = 7
+            if age_days >= 26:
+                buckets["far"].append((age_days, r))
+            elif age_days >= 11:
+                buckets["mid"].append((age_days, r))
+            else:
+                buckets["near"].append((age_days, r))
+
+        # 每天确定性轮换各桶内起始偏移，交错从 far -> mid -> near 抽样
+        day_seed = local_today.toordinal()
+        ordered_candidates: list[tuple[int, sqlite3.Row]] = []
+        bucket_lists: list[list[tuple[int, sqlite3.Row]]] = []
+        for bname in ("far", "mid", "near"):
+            items = buckets[bname]
+            if not items:
+                continue
+            shift = day_seed % len(items)
+            bucket_lists.append(items[shift:] + items[:shift])
+        max_len = max((len(bl) for bl in bucket_lists), default=0)
+        for i in range(max_len):
+            for bl in bucket_lists:
+                if i < len(bl):
+                    ordered_candidates.append(bl[i])
+
+        for age_days, r in ordered_candidates:
+            body = _clean_snippet(str(r["content"] or ""), 150)
+            entry_date = str(r["entry_date"])
             bg = _search_related_background(
                 config,
                 body,

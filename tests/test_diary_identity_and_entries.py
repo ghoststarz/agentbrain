@@ -832,7 +832,7 @@ def test_s4_no_session_stub_and_full_session_id_idempotent(tmp_path: Path) -> No
     assert expected_line in text1
     assert "[[S-" not in text1
 
-    # 同 session 更新，验证幂等不重复追加
+    # 同 session 补充新小节，验证来源行幂等不重复追加
     res2 = validate_and_apply_batch(
         cfg,
         store,
@@ -844,7 +844,9 @@ def test_s4_no_session_stub_and_full_session_id_idempotent(tmp_path: Path) -> No
                 {
                     "op_type": "longterm_upsert",
                     "note_type": "decision",
-                    "title": "去掉会话stub",
+                    "title": "补充说明",
+                    "merge_into": "去掉会话stub",
+                    "section_key": "记忆系统.会话来源补充",
                     "content": "补充一句更新后的内容。",
                     "source_refs": [f"hermes:{sid}:e-2"],
                 }

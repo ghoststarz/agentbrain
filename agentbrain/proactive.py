@@ -782,6 +782,89 @@ class ProactiveStore:
         pro = raw.get("proactive")
         return isinstance(pro, dict) and pro.get("nightly_enabled") is True
 
+    def flush_idle_incremental_remainders(
+        self,
+        *,
+        idle_minutes: int = 30,
+        min_turns: int = 2,
+    ) -> int:
+        """结算空闲超时的增量余数批次：防止换会话/重启导致 2–4 轮对话永远凑不满 5 轮而悬空到夜间。
+
+        幂等：使用标准 `inc:<client>:<session_id>:<batch_start>:<batch_end>` 幂等键并推进 `last_scheduled_turn`。
+        """
+        now_utc = ensure_utc(self.clock.now_utc())
+        now_us = dt_to_us(now_utc)
+        idle_cutoff_us = now_us - int(max(1, idle_minutes) * 60 * 1_000_000)
+        batch_size = max(1, int(self.config.incremental_batch_size))
+        eff_min_turns = max(1, min(int(min_turns), batch_size - 1)) if batch_size > 1 else 1
+        created = 0
+
+        with self._tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT client, session_id, completed_human_turns, last_scheduled_turn, last_reviewed_turn
+                FROM session_counters
+                WHERE (completed_human_turns - last_scheduled_turn) >= ?
+                  AND (completed_human_turns - last_scheduled_turn) < ?
+                  AND completed_human_turns > last_reviewed_turn
+                """,
+                (eff_min_turns, batch_size),
+            ).fetchall()
+            for r in rows:
+                client = str(r["client"])
+                session_id = str(r["session_id"])
+                completed = int(r["completed_human_turns"])
+                last_sched = int(r["last_scheduled_turn"])
+                last_ev = conn.execute(
+                    """
+                    SELECT MAX(occurred_at_us) AS max_us
+                    FROM events
+                    WHERE client = ? AND session_id = ? AND countable = 1
+                    """,
+                    (client, session_id),
+                ).fetchone()
+                if last_ev is None or last_ev["max_us"] is None:
+                    continue
+                if int(last_ev["max_us"]) > idle_cutoff_us:
+                    continue
+                batch_start = last_sched + 1
+                batch_end = completed
+                if batch_end < batch_start:
+                    continue
+                idem_key = f"inc:{client}:{session_id}:{batch_start}:{batch_end}"
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO jobs (
+                        idempotency_key, job_type, status,
+                        client, session_id, batch_start, batch_end,
+                        event_count, attempts, max_attempts,
+                        created_at_utc, created_at_us
+                    ) VALUES (?, 'incremental', 'pending', ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    """,
+                    (
+                        idem_key,
+                        client,
+                        session_id,
+                        batch_start,
+                        batch_end,
+                        batch_end - batch_start + 1,
+                        self.config.max_attempts,
+                        now_utc.isoformat(),
+                        now_us,
+                    ),
+                )
+                if cur.rowcount > 0:
+                    created += 1
+                    conn.execute(
+                        """
+                        UPDATE session_counters
+                        SET last_scheduled_turn = ?, updated_at_utc = ?
+                        WHERE client = ? AND session_id = ?
+                        """,
+                        (batch_end, now_utc.isoformat(), client, session_id),
+                    )
+        return created
+
     def tick(
         self,
         *,

@@ -584,23 +584,53 @@ class BrokerService:
         if include_diary not in ("auto", "always"):
             return "skipped", 0
 
+        effective_query = query
+        diary_k = 5
         if include_diary == "auto":
             guard_fn = self._resolve_diary_guard_fn()
             if guard_fn is None:
                 result["diary_gate_reason"] = "guard_unavailable"
                 return "deny:guard_unavailable", 0
+            eval_fn = None
             try:
-                allowed, reason = guard_fn(
-                    query,
-                    channel=channel,
-                    mode=mode,
-                    client_can_casual=can_casual,
-                    config=self.config,
+                from agentbrain.focus_guard import (
+                    evaluate_diary_recall as _eval_fn,
+                    should_recall_diary as _orig_guard_fn,
                 )
-            except Exception as exc:  # noqa: BLE001 —— fail-open
-                _logger.debug("should_recall_diary failed (ignored): %s", exc)
-                result["diary_gate_reason"] = "guard_error"
-                return "deny:guard_error", 0
+                if guard_fn is _orig_guard_fn:
+                    eval_fn = _eval_fn
+            except ImportError:
+                eval_fn = None
+            if eval_fn is not None:
+                try:
+                    allowed, reason, eff_q, max_k = eval_fn(
+                        query,
+                        channel=channel,
+                        mode=mode,
+                        client_can_casual=can_casual,
+                        config=self.config,
+                    )
+                    if eff_q:
+                        effective_query = eff_q
+                    if max_k is not None and max_k > 0:
+                        diary_k = min(diary_k, int(max_k))
+                except Exception as exc:  # noqa: BLE001 —— fail-open
+                    _logger.debug("evaluate_diary_recall failed (ignored): %s", exc)
+                    result["diary_gate_reason"] = "guard_error"
+                    return "deny:guard_error", 0
+            else:
+                try:
+                    allowed, reason = guard_fn(
+                        query,
+                        channel=channel,
+                        mode=mode,
+                        client_can_casual=can_casual,
+                        config=self.config,
+                    )
+                except Exception as exc:  # noqa: BLE001 —— fail-open
+                    _logger.debug("should_recall_diary failed (ignored): %s", exc)
+                    result["diary_gate_reason"] = "guard_error"
+                    return "deny:guard_error", 0
             result["diary_gate_reason"] = str(reason)
             if not allowed:
                 return f"deny:{reason}", 0
@@ -616,10 +646,10 @@ class BrokerService:
         try:
             diary_res = search_fn(
                 self.config,
-                query,
+                effective_query,
                 ledger="all",
                 days=None,
-                k=5,
+                k=diary_k,
                 max_chars=600,
                 min_score=0.25,
                 can_casual=can_casual,

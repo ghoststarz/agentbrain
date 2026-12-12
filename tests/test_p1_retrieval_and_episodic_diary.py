@@ -388,10 +388,10 @@ def test_s2_case_insensitive_exclusions_and_diary_table_isolation(isolated_env: 
         ("Traceback (most recent call last):\n  File 'a.py'", {"mode": "chat"}, False, "casual_code_override"),
         # --- 类别 3：生活 / 情绪 / 回忆破冰词 ---
         ("今天写代码写得好累啊，pytest 一直挂", {}, True, "personal_cue"),
-        ("你还记得上次那辆车模吗", {}, True, "personal_cue"),
+        ("你还记得上次我们聊过那部电影吗", {}, True, "personal_cue"),
         ("有点焦虑，睡不着", {}, True, "personal_cue"),
-        ("薄荷糖快吃完了", {}, True, "personal_cue"),
-        ("玻璃罐里的白石子还在吗", {}, True, "personal_cue"),
+        ("今天心情有点低落，想聊聊", {}, True, "personal_cue"),
+        ("突然想起那天晚上的事", {}, True, "personal_cue"),
         ("晚安，早点休息", {}, True, "personal_cue"),
         ("最近怎么样呀，陪我聊会儿", {}, True, "personal_cue"),
         # --- 类别 4：强工作信号 ---

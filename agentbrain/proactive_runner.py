@@ -223,6 +223,10 @@ class ProactiveRunner:
             self.last_hermes_report = hermes_report
 
         tick_res = store.tick()
+        try:
+            store.flush_idle_incremental_remainders()
+        except Exception:
+            pass
 
         def _heartbeat() -> bool:
             if self._lease_token is None:

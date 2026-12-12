@@ -207,6 +207,27 @@ def read_hot_memory(config: AppConfig, max_chars: int | None = None) -> str:
     return _truncate_text(body, limit)
 
 
+def read_state_updated_date(config: AppConfig) -> str:
+    """从 STATE.md frontmatter 提取 updated 日期（MM-DD 或 YYYY-MM-DD）；缺失返回空串。"""
+    state_path = config.profile_dir / "20_LongTerm" / "Entities" / "STATE.md"
+    if not state_path.exists() or not state_path.is_file():
+        return ""
+    try:
+        raw = state_path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    fm = _FRONTMATTER_RE.match(raw)
+    if not fm:
+        return ""
+    for ln in fm.group(0).splitlines():
+        s = ln.strip()
+        if s.lower().startswith("updated:"):
+            val = s.split(":", 1)[1].strip().strip("'\"")
+            m = re.search(r"(\d{4})-(\d{2})-(\d{2})", val)
+            return f"{m.group(2)}-{m.group(3)}" if m else val
+    return ""
+
+
 def read_state_excerpt(config: AppConfig, max_chars: int = 200) -> str:
     """从 20_LongTerm/Entities/STATE.md 提取「现在」与「念头」有效正文（<=max_chars）。
 
@@ -266,10 +287,13 @@ def render_boot(config: AppConfig, target: str = "codex") -> dict[str, Any]:
 
     # 为 antigravity 及预算充足的非 hermes 目标注入轻量「## 此刻」区块与视角锚定
     state_text = ""
+    state_updated = ""
     perspective_line = ""
     if clean_target != "hermes" and budget >= 800:
         state_budget = int(inject_cfg.get("state_chars", 200))
         state_text = read_state_excerpt(config, max_chars=state_budget)
+        if state_text:
+            state_updated = read_state_updated_date(config)
         perspective_line = PERSPECTIVE_ANCHOR
 
     open_tasks = list_open_handoffs(config, limit=3)
@@ -292,7 +316,8 @@ def render_boot(config: AppConfig, target: str = "codex") -> dict[str, Any]:
         if perspective_line:
             parts.append(perspective_line)
         if st_txt:
-            parts.append(f"## 此刻\n{st_txt}")
+            st_heading = f"## 此刻（{state_updated}）" if state_updated else "## 此刻"
+            parts.append(f"{st_heading}\n{st_txt}")
         parts.append(f"## 热记忆\n{h_txt}")
         if t_txt:
             parts.append(f"## 待续\n{t_txt}")

@@ -968,10 +968,21 @@ def segment_job_prompts_with_snapshots(
     ordered_events = countable_events + uncountable_events
 
     max_ctx = config.memory.proactive.model_max_context_chars
+    hot_stale_line = ""
+    if job.job_type in ("nightly", "nightly_work") and ordered_events:
+        hot_p = config.profile_dir / "10_Working" / "HOT.md"
+        try:
+            if hot_p.is_file():
+                age_days = (dt.datetime.now(dt.timezone.utc).timestamp() - hot_p.stat().st_mtime) / 86400.0
+                if age_days >= 3.0:
+                    hot_stale_line = "hot_stale=true（HOT.md 已超过 3 天未更新，若今天有阶段进展请顺手刷新 hot_update）\n"
+        except OSError:
+            pass
     header = (
         f"job_id={job.job_id} job_type={job.job_type} idempotency_key={job.idempotency_key} "
         f"window_id={job.window_id or ''} hot_max_chars={config.memory.hot_max_chars}\n"
         f"{format_local_now()}\n"
+        f"{hot_stale_line}"
     )
     context_budget = min(max_ctx // 3, 6000)
     existing_ctx, snapshot_hashes = _collect_existing_context(config, ordered_events, context_budget)

@@ -2309,6 +2309,80 @@ def validate_and_apply_batch(
                             note_type == "state"
                             or rel.replace("\\", "/") == "20_LongTerm/Entities/STATE.md"
                         )
+                        # ADR 防复盘误覆盖护栏：禁止无 section_key 整篇覆写既有 ADR，
+                        # 以及禁止直接覆写/废止既有 ADR 已有小节结论；改为落草案 + 发高优 notice 等人工确认。
+                        rel_norm = rel.replace("\\", "/")
+                        is_existing_adr = (
+                            note_type == "decision"
+                            and existing is not None
+                            and rel_norm.startswith("20_LongTerm/Decisions/ADR-")
+                        )
+                        if is_existing_adr:
+                            sec_key_clean = str(op.get("section_key") or "").strip()
+                            block_reason = ""
+                            if not sec_key_clean:
+                                block_reason = "missing_section_key"
+                            else:
+                                existing_sec_keys = {
+                                    m.group(1).strip()
+                                    for m in re.finditer(r"<!--\s*section_key:\s*(.+?)\s*-->", existing)
+                                }
+                                existing_headings = {
+                                    normalize_note_title(m.group(1))
+                                    for m in re.finditer(r"(?m)^###\s+(.+?)\s*$", existing)
+                                }
+                                if sec_key_clean in existing_sec_keys or normalize_note_title(title) in existing_headings:
+                                    block_reason = "overwrite_existing_section"
+                            if block_reason:
+                                try:
+                                    from agentbrain.conflicts import append_notice
+
+                                    proposal_path = config.broker.state_dir / "adr_proposals.jsonl"
+                                    proposal_path.parent.mkdir(parents=True, exist_ok=True)
+                                    proposal_rec = {
+                                        "ts": eff_clock.now_utc().isoformat(),
+                                        "job_id": job.job_id,
+                                        "target_rel": rel_norm,
+                                        "reason": block_reason,
+                                        "title": title,
+                                        "section_key": sec_key_clean,
+                                        "summary": str(op.get("summary") or ""),
+                                        "content": content,
+                                        "source_refs": list(op["source_refs"]),
+                                    }
+                                    with proposal_path.open("a", encoding="utf-8", newline="\n") as pf:
+                                        pf.write(json.dumps(proposal_rec, ensure_ascii=False) + "\n")
+                                    append_notice(
+                                        config.broker.state_dir / "notices.jsonl",
+                                        kind="severe",
+                                        text=(
+                                            f"复盘拟修改既有决策 {Path(rel_norm).stem}"
+                                            f"（{sec_key_clean or title}），已拦截原页覆盖，提案已存 adr_proposals.jsonl"
+                                        ),
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                store.record_applied_op(
+                                    op_id=op_id,
+                                    job_id=job.job_id,
+                                    job_idempotency_key=job.idempotency_key,
+                                    op_type=op_type,
+                                    dedupe_key=dedupe_key,
+                                    target_path=rel,
+                                    target_date=today_str,
+                                    source_refs=op["source_refs"],
+                                )
+                                skipped_dedupe += 1
+                                op_records.append(
+                                    {
+                                        "op_id": op_id,
+                                        "op_type": op_type,
+                                        "status": "blocked_adr_guard",
+                                        "target_rel": rel,
+                                        "reason": block_reason,
+                                    }
+                                )
+                                continue
                         rendered = _format_longterm_note_content(
                             existing_text=existing,
                             note_type=note_type,
