@@ -53,7 +53,7 @@ _TOPIC_MODE_AFFINITY: dict[str, tuple[str, ...]] = {
     "ongoing_thread": ("life_spark", "half_hook", "shared_wonder", "quick_choice", "callback_riff"),
     "daily_detail": ("micro_moment", "playful_poke", "weird_thought", "life_spark", "honest_confess"),
     "box_inbox": ("half_hook", "shared_wonder", "casual_ask", "playful_poke"),
-    "light_care": ("gentle_check", "micro_moment", "playful_poke", "honest_confess"),
+    "light_care": ("warm_care", "gentle_check", "micro_moment", "playful_poke", "honest_confess"),
     "freeform": ("quick_choice", "half_hook", "playful_poke", "mini_game", "micro_moment", "weird_thought", "life_spark", "casual_ask"),
 }
 

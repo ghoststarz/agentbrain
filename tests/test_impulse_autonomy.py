@@ -380,7 +380,7 @@ def test_opener_mode_dual_cooldown_and_state_adaptation(tmp_path: Path) -> None:
     """验证 13 种 opener_mode 的双维冷却与 post_work / 深夜状态适配。"""
     from agentbrain.impulse import OPENER_MODES
 
-    assert len(OPENER_MODES) == 13
+    assert len(OPENER_MODES) == 14
     cfg, _ = _build_env(tmp_path)
     # 本地时间 14:00（UTC 06:00 +8）
     day_utc = dt.datetime(2026, 12, 12, 6, 0, tzinfo=dt.timezone.utc)
@@ -510,3 +510,54 @@ def test_freeform_slots_and_background_fermentation(tmp_path: Path) -> None:
 
     fres3 = ferment_pending_impulses(cfg_more, store, now_utc=now_utc, model_caller=_mock_boom)
     assert fres3["ok"] is True and fres3["fermented"] == 0 and fres3["failed"] >= 1
+
+
+def test_light_care_remembered_and_meal_slot_scoring(tmp_path: Path) -> None:
+    """验证日常关心（具体惦记 + 时段生活关心）策展与错时段抑制。"""
+    cfg, _ = _build_env(tmp_path)
+    # 本地 12:15（UTC 04:15 +8）
+    lunch_utc = dt.datetime(2026, 12, 13, 4, 15, tzinfo=dt.timezone.utc)
+    clock = ManualClock(lunch_utc)
+
+    pstore = ProactiveStore.from_app_config(cfg, clock=clock)
+    pstore.ingest_event(
+        client="antigravity",
+        session_id="sess-care-1",
+        event_id="ev-care-1",
+        event_kind="human_turn",
+        occurred_at=lunch_utc - dt.timedelta(hours=18),
+        content="User: 昨晚熬夜写稿，今天左腿还有点发酸\nAssistant: 早点歇着",
+    )
+
+    store = ImpulseStore.from_app_config(cfg, clock=clock)
+    res = curate_impulses(cfg, store, now_utc=lunch_utc, can_casual=True, ferment=False)
+    assert res["added_by_type"]["light_care"] == 2
+
+    snap = store.snapshot(allow_casual=True, limit=20, now_utc=lunch_utc)
+    care_cards = [p for p in snap["pending"] if p["topic_type"] == "light_care"]
+    assert len(care_cards) == 2
+    assert all(c["opener_mode"] == "warm_care" for c in care_cards)
+    hints = {c["trigger_hint"] for c in care_cards}
+    assert "lunch" in hints and "any" in hints
+
+    # 验证 lunch 卡片在午饭点加权，在晚上 21:00 被强抑制
+    lunch_only = ImpulseStore(tmp_path / "meal_only.db", clock=clock)
+    lunch_only.enqueue_impulse(
+        topic_type="light_care",
+        title="日常关心：午饭与歇口气",
+        grounding="care:2026-12-13:lunch",
+        context_bundle={"summary": "问午饭"},
+        salience=0.70,
+        trigger_hint="lunch",
+        opener_mode="warm_care",
+        ttl_hours=24.0,
+        now_utc=lunch_utc,
+    )
+    at_lunch = lunch_only.pick_next(claim=False, min_score=0.01, now_utc=lunch_utc)
+    at_night = lunch_only.pick_next(
+        claim=False,
+        min_score=0.01,
+        now_utc=dt.datetime(2026, 12, 13, 13, 0, tzinfo=dt.timezone.utc),  # 本地 21:00
+    )
+    assert at_lunch is not None and at_night is not None
+    assert at_lunch["score"] > at_night["score"] * 3.0

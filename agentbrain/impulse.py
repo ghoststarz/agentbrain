@@ -115,6 +115,13 @@ OPENER_MODES: dict[str, dict[str, str]] = {
         "length_hint": "15-45字，单条短消息，极轻在场感",
         "guidance": "不查岗、不提工作清单、禁客服关怀套话，极轻地递一句在场感。",
     },
+    "warm_care": {
+        "category": "C_relational",
+        "label": "具体关心 / 惦记",
+        "energy_level": "light",
+        "length_hint": "20-60字，单条短消息，像熟人顺嘴惦记一句",
+        "guidance": "带着具体的生活细节或最近惦记的事关心一句（饭点、作息、身体或刚忙完的状态），有温度不爹味，严禁干巴巴的客服套话。",
+    },
     "shared_wonder": {
         "category": "C_relational",
         "label": "分享好玩角度",
@@ -148,9 +155,14 @@ _DEFAULT_MODE_BY_TOPIC: dict[str, str] = {
     "ongoing_thread": "life_spark",
     "daily_detail": "micro_moment",
     "box_inbox": "half_hook",
-    "light_care": "gentle_check",
+    "light_care": "warm_care",
     "freeform": "weird_thought",
 }
+
+_CARE_CUE_RE = re.compile(
+    r"疼|痛|酸|累|疲惫|熬夜|失眠|没睡|困|感冒|发烧|咳嗽|头晕|胃|腿|肩|腰|赶稿|ddl|汇报|面试|答辩|降温|变冷|下雨|没吃|饿了",
+    re.IGNORECASE,
+)
 
 _FREEFORM_CANDIDATE_MODES: tuple[str, ...] = (
     "quick_choice",
@@ -853,7 +865,17 @@ class ImpulseStore:
         # 时段与用户状态适配矩阵
         hint = str(row["trigger_hint"] or "any").lower()
         period_bonus = 1.0
-        if user_state and user_state != "any" and hint == user_state:
+        if hint == "lunch":
+            period_bonus *= 1.30 if (11 <= local_hour <= 13) else 0.25
+        elif hint == "afternoon":
+            period_bonus *= 1.20 if (14 <= local_hour <= 17) else 0.45
+        elif hint == "dinner":
+            period_bonus *= 1.30 if (17 <= local_hour <= 20) else 0.25
+        elif hint == "late_evening":
+            period_bonus *= 1.25 if (21 <= local_hour <= 23) else 0.30
+        elif hint == "morning":
+            period_bonus *= 1.20 if (8 <= local_hour <= 11) else 0.40
+        elif user_state and user_state != "any" and hint == user_state:
             period_bonus *= 1.15
         elif hint == "evening" and (19 <= local_hour <= 23):
             period_bonus *= 1.10
@@ -861,7 +883,7 @@ class ImpulseStore:
         if user_state == "post_work":
             if energy_level == "deep" or opener_mode in ("mini_game", "casual_ask"):
                 period_bonus *= 0.30
-            elif opener_mode in ("gentle_check", "playful_poke", "micro_moment"):
+            elif opener_mode in ("gentle_check", "warm_care", "playful_poke", "micro_moment"):
                 period_bonus *= 1.25
         else:
             if local_hour >= 22 or local_hour < 2:
@@ -1709,6 +1731,127 @@ def _curate_freeform_slots(
     return added
 
 
+def _curate_light_care(
+    config: AppConfig,
+    store: ImpulseStore,
+    *,
+    now_utc: dt.datetime,
+    can_casual: bool,
+) -> int:
+    """策展日常关心（light_care）：优先具体生活惦记，其次按当前时段补一条自然生活关心。"""
+    added = 0
+    local_now = now_utc.astimezone()
+    local_day = local_now.date().isoformat()
+    local_hour = local_now.hour
+
+    # 1) 从近期跨端互动或 HOT.md 提取具体惦记（身体/作息/忙完后的状态）
+    remembered_snippet = ""
+    remembered_grounding = ""
+    proactive_db = config.proactive_db_path
+    if proactive_db.is_file():
+        cutoff_us = dt_to_us(now_utc - dt.timedelta(days=5))
+        try:
+            con = sqlite3.connect(f"file:{proactive_db.as_posix()}?mode=ro", uri=True, timeout=3)
+            con.row_factory = sqlite3.Row
+            try:
+                rows = con.execute(
+                    """
+                    SELECT id, content FROM events
+                    WHERE event_kind = 'human_turn' AND countable = 1 AND occurred_at_us >= ?
+                    ORDER BY occurred_at_us DESC LIMIT 24
+                    """,
+                    (cutoff_us,),
+                ).fetchall()
+            finally:
+                con.close()
+            for r in rows:
+                raw = str(r["content"] or "").strip()
+                if not raw or _META_NOISE_RE.search(raw):
+                    continue
+                user_part = _ASSISTANT_SPLIT_RE.split(raw, maxsplit=1)[0]
+                user_part = _USER_PREFIX_RE.sub("", user_part).strip()
+                user_part = _CODE_FENCE_RE.sub(" ", user_part)
+                snippet = _clean_snippet(user_part, 90)
+                if len(snippet) >= 6 and _CARE_CUE_RE.search(snippet):
+                    remembered_snippet = snippet
+                    remembered_grounding = f"care:event:{r['id']}"
+                    break
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("curate light_care events scan failed", exc_info=True)
+
+    if not remembered_snippet:
+        hot_path = config.profile_dir / "10_Working" / "HOT.md"
+        if hot_path.is_file():
+            try:
+                for ln in hot_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    clean_ln = _clean_snippet(ln.strip(" \t-*•"), 90)
+                    if len(clean_ln) >= 8 and _CARE_CUE_RE.search(clean_ln) and not _META_NOISE_RE.search(clean_ln):
+                        remembered_snippet = clean_ln
+                        remembered_grounding = f"care:hot:{_norm_dedupe_hash('light_care', clean_ln)}"
+                        break
+            except OSError:
+                pass
+
+    if remembered_snippet:
+        card_id = store.enqueue_impulse(
+            topic_type="light_care",
+            title=f"惦记着的事：{_clean_snippet(remembered_snippet, 40)}",
+            grounding=remembered_grounding,
+            context_bundle={
+                "summary": f"最近他提到过这件事：{remembered_snippet}",
+                "background": [],
+                "tone_hint": "像熟人顺嘴惦记一句近况或好点没，温暖具体、绝不写成客服关怀或建议清单",
+            },
+            salience=0.76,
+            trigger_hint="any",
+            ttl_hours=36.0,
+            requires_casual=False,
+            opener_mode="warm_care",
+            energy_level="light",
+            now_utc=now_utc,
+        )
+        if card_id is not None:
+            added += 1
+
+    # 2) 按当前时段补一条自然的生活节律关心（严格绑 trigger_hint，避免错时段发问）
+    if can_casual:
+        slot_spec: tuple[str, str, str] | None = None
+        if 8 <= local_hour <= 10:
+            slot_spec = ("morning", "上午状态轻问候", "上午刚开始不久，随口问一句睡醒没、今天精神怎么样，轻巧不查岗。")
+        elif 11 <= local_hour <= 13:
+            slot_spec = ("lunch", "午饭与歇口气", "到午饭点左右了，顺嘴关心一句吃了没或吃啥了，像熟人随口一问。")
+        elif 14 <= local_hour <= 17:
+            slot_spec = ("afternoon", "午后犯困轻戳", "下午容易发困走神，轻轻松松问一句这会儿是不是眼皮打架了。")
+        elif 17 <= local_hour <= 20:
+            slot_spec = ("dinner", "晚饭与收工状态", "傍晚到晚饭点了，顺嘴关心一句晚饭打算吃啥、今天累不累。")
+        elif 21 <= local_hour <= 23:
+            slot_spec = ("late_evening", "睡前收尾轻关心", "夜深了，极轻地问一句是不是快收尾休息了，别熬太晚，不爹味说教。")
+
+        if slot_spec is not None:
+            slot_hint, slot_title, slot_summary = slot_spec
+            card_id = store.enqueue_impulse(
+                topic_type="light_care",
+                title=f"日常关心：{slot_title}",
+                grounding=f"care:{local_day}:{slot_hint}",
+                context_bundle={
+                    "summary": slot_summary,
+                    "background": [],
+                    "tone_hint": "熟人之间的自然关心，具体轻巧，严禁“记得多喝水注意休息哦”这种客服腔",
+                },
+                salience=0.70,
+                trigger_hint=slot_hint,
+                ttl_hours=4.0,
+                requires_casual=True,
+                opener_mode="warm_care",
+                energy_level="light",
+                now_utc=now_utc,
+            )
+            if card_id is not None:
+                added += 1
+
+    return added
+
+
 def curate_impulses(
     config: AppConfig,
     store: ImpulseStore | None = None,
@@ -1726,6 +1869,7 @@ def curate_impulses(
     echoes_added = _curate_memory_echoes(config, target_store, now_utc=now_dt, can_casual=can_casual)
     cross_added = _curate_cross_channel_events(config, target_store, now_utc=now_dt, can_casual=can_casual)
     box_added, daily_added = _curate_box_and_daily(config, target_store, now_utc=now_dt, can_casual=can_casual)
+    care_added = _curate_light_care(config, target_store, now_utc=now_dt, can_casual=can_casual)
     freeform_added = _curate_freeform_slots(target_store, now_utc=now_dt, can_casual=can_casual)
 
     fermented_count = 0
@@ -1738,7 +1882,7 @@ def curate_impulses(
         except Exception:  # noqa: BLE001 —— 发酵严格 fail-open，绝不阻塞策展
             _LOGGER.debug("impulse fermentation skipped/failed", exc_info=True)
 
-    total_added = threads_added + echoes_added + cross_added + box_added + daily_added + freeform_added
+    total_added = threads_added + echoes_added + cross_added + box_added + daily_added + care_added + freeform_added
     return {
         "ok": True,
         "expired": expired,
@@ -1750,6 +1894,7 @@ def curate_impulses(
             "cross_channel": cross_added,
             "box_inbox": box_added,
             "daily_detail": daily_added,
+            "light_care": care_added,
             "freeform": freeform_added,
         },
     }
