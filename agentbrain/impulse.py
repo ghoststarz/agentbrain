@@ -107,8 +107,8 @@ OPENER_MODES: dict[str, dict[str, str]] = {
         "category": "C_relational",
         "label": "旧梗返场 / 续聊",
         "energy_level": "medium",
-        "length_hint": "25-65字，单条短消息，自然续上旧梗",
-        "guidance": "禁止说“我记得N天前…”，像真人一样顺着老梗或未完话题自然补一句。",
+        "length_hint": "25-65字，单条短消息，顺嘴带出前情再续聊",
+        "guidance": "如果这件事隔了一阵没提，必须先用半句自然带出前情（如“前两天你不是说…”），让对方一眼明白你在说什么，绝不没头没尾凭空接话。",
     },
     "gentle_check": {
         "category": "C_relational",
@@ -1416,8 +1416,8 @@ def _curate_memory_echoes(
         return 0
 
     local_today = now_utc.astimezone().date()
-    max_date = (local_today - dt.timedelta(days=4)).isoformat()
-    min_date = (local_today - dt.timedelta(days=45)).isoformat()
+    max_date = (local_today - dt.timedelta(days=3)).isoformat()
+    min_date = (local_today - dt.timedelta(days=14)).isoformat()
     added = 0
     try:
         with connect_db(db_path) as conn:
@@ -1500,7 +1500,7 @@ def _curate_memory_echoes(
                     "age_days": age_days,
                     "ledger": str(r["ledger"]),
                 },
-                salience=0.66 if r["kind"] == "wander" else 0.62,
+                salience=0.56 if r["kind"] == "wander" else 0.52,
                 trigger_hint="any",
                 ttl_hours=48.0,
                 requires_casual=(str(r["ledger"]) in ("private", "lifelog")),
