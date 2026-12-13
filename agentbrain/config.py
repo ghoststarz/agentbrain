@@ -126,6 +126,11 @@ class ImpulseConfig:
     ferment_max_per_cycle: int = 2
     ferment_daily_cap: int = 10
     ferment_timeout_s: float = 20.0
+    explore_enabled: bool = True
+    explore_daily_cap: int = 2
+    explore_max_reads_per_run: int = 2
+    explore_exa_daily_cap: int = 1
+    explore_timeout_s: float = 25.0
 
 
 class ProactiveConfigError(ValueError):
@@ -587,6 +592,11 @@ def load_memory_config(
         ferment_max_per_cycle=max(0, int(impulse_raw.get("ferment_max_per_cycle", 2))),
         ferment_daily_cap=max(0, int(impulse_raw.get("ferment_daily_cap", 10))),
         ferment_timeout_s=max(3.0, float(impulse_raw.get("ferment_timeout_s", 20.0))),
+        explore_enabled=bool(impulse_raw.get("explore_enabled", True)),
+        explore_daily_cap=max(0, int(impulse_raw.get("explore_daily_cap", 2))),
+        explore_max_reads_per_run=max(1, int(impulse_raw.get("explore_max_reads_per_run", 2))),
+        explore_exa_daily_cap=max(0, int(impulse_raw.get("explore_exa_daily_cap", 1))),
+        explore_timeout_s=max(5.0, float(impulse_raw.get("explore_timeout_s", 25.0))),
     )
 
     memory = MemoryConfig(

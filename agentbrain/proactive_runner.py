@@ -81,6 +81,7 @@ class ProactiveRunner:
         self._lease_token: str | None = None
         self._last_ide_scan_utc: dt.datetime | None = None
         self._last_impulse_curate_utc: dt.datetime | None = None
+        self._last_web_explore_utc: dt.datetime | None = None
         self._last_heartbeat_log_utc: dt.datetime | None = None
         self._idle_cycles_since_log: int = 0
         self.last_ide_report: IdeScanReport | None = None
@@ -263,6 +264,21 @@ class ProactiveRunner:
 
                 curate_impulses(self.config, now_utc=now_curate_utc, can_casual=True)
                 self._last_impulse_curate_utc = now_curate_utc
+            except Exception:
+                pass
+        # 后台静默全球网页漫游（每 6 小时最多试一次，受 explore_daily_cap 每日硬顶保护）
+        if (
+            self.config.memory.impulse.explore_enabled
+            and (
+                self._last_web_explore_utc is None
+                or (now_curate_utc - self._last_web_explore_utc).total_seconds() >= 6 * 3600
+            )
+        ):
+            try:
+                from agentbrain.explorer import run_web_exploration
+
+                run_web_exploration(self.config, now_utc=now_curate_utc)
+                self._last_web_explore_utc = now_curate_utc
             except Exception:
                 pass
         self._persist_runner_status(store)

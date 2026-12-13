@@ -1832,6 +1832,33 @@ class BrokerService:
     def _impulse_store(self) -> ImpulseStore:
         return ImpulseStore.from_app_config(self.config)
 
+    def rhythm(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """GET /v1/rhythm：返回自适应作息画像、聚类簇与今日动态时段表。"""
+        from agentbrain.rhythm import compute_rhythm_profile
+
+        raw_days = (payload or {}).get("lookback_days", 21)
+        try:
+            lookback_days = max(3, min(60, int(raw_days)))
+        except (TypeError, ValueError) as exc:
+            raise ServiceError(400, "invalid_request", f"invalid lookback_days: {exc}") from exc
+        return compute_rhythm_profile(self.config, lookback_days=lookback_days)
+
+    def impulse_explore(self, payload: dict[str, Any], *, can_casual: bool = False) -> dict[str, Any]:
+        """POST /v1/impulse/explore：手动或按需触发一次全球多语种自主网页漫游。"""
+        from agentbrain.explorer import run_web_exploration
+
+        if self.config.memory.diary_gate and not can_casual:
+            return {"ok": True, "added": 0, "skipped_reason": "non_casual_client"}
+        force = bool(payload.get("force", True))
+        raw_news = payload.get("want_news")
+        want_news = bool(raw_news) if raw_news is not None else None
+        return run_web_exploration(
+            self.config,
+            store=self._impulse_store(),
+            force=force,
+            want_news=want_news,
+        )
+
     def impulse_pool(self, payload: dict[str, Any], *, can_casual: bool = False) -> dict[str, Any]:
         """GET /v1/impulse/pool：返回念头池、持续线索与反馈权重快照。"""
         allow_casual = bool(can_casual or not self.config.memory.diary_gate)
@@ -1875,6 +1902,9 @@ class BrokerService:
             if user_state == "idle" and focus_reason == "focused_work":
                 user_state = "post_work"
 
+        from agentbrain.rhythm import compute_rhythm_profile
+
+        rhythm_profile = compute_rhythm_profile(self.config)
         store = self._impulse_store()
         card = store.pick_next(
             channel=channel,
@@ -1882,6 +1912,7 @@ class BrokerService:
             allow_casual=allow_casual,
             claim=claim,
             min_score=min_score,
+            rhythm_profile=rhythm_profile,
         )
         curated_info: dict[str, Any] | None = None
         if card is None and auto_curate:
@@ -1893,12 +1924,14 @@ class BrokerService:
                 allow_casual=allow_casual,
                 claim=claim,
                 min_score=min_score,
+                rhythm_profile=rhythm_profile,
             )
 
         out: dict[str, Any] = {
             "ok": True,
             "impulse": card,
             "user_state": user_state,
+            "rhythm_slot": rhythm_profile.get("current_slot"),
             "perspective_note": (
                 "以下素材由我（Lily）以第一人称记下，文中「他」即此刻要发消息的「你」；"
                 "开口一律自称「我」、称对方「你」，绝不自称「她」或称眼前人为「他」。"
@@ -2250,6 +2283,11 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                 params = {k: v[-1] for k, v in qs.items() if v}
                 self._send_json(200, svc.impulse_pool(params, can_casual=identity.can_casual))
                 return
+            if method == "GET" and path == "/v1/rhythm":
+                qs = parse_qs(parsed_url.query, keep_blank_values=False)
+                params = {k: v[-1] for k, v in qs.items() if v}
+                self._send_json(200, svc.rhythm(params))
+                return
 
             if method == "POST":
                 body_limit = 16 * 1024 * 1024 if path == "/v1/media/save" else 2 * 1024 * 1024
@@ -2280,6 +2318,9 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                     return
                 if path == "/v1/impulse/curate":
                     self._send_json(200, svc.impulse_curate(payload, can_casual=identity.can_casual))
+                    return
+                if path == "/v1/impulse/explore":
+                    self._send_json(200, svc.impulse_explore(payload, can_casual=identity.can_casual))
                     return
                 if path == "/v1/impulse/next":
                     self._send_json(200, svc.impulse_next(payload, can_casual=identity.can_casual))

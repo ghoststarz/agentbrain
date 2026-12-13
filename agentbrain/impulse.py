@@ -26,6 +26,7 @@ from agentbrain.config import AppConfig
 from agentbrain.focus_guard import should_recall_diary
 from agentbrain.index import connect_db
 from agentbrain.proactive_clock import Clock, SystemClock, dt_to_us, ensure_utc
+from agentbrain.rhythm import compute_rhythm_profile, slot_match_multiplier
 from agentbrain.segment import segment_for_index
 
 _LOGGER = logging.getLogger(__name__)
@@ -38,6 +39,7 @@ VALID_TOPIC_TYPES = frozenset({
     "box_inbox",
     "light_care",
     "freeform",
+    "world_watch",
 })
 
 # 4 大类 13 种宽谱系对话发起模式（Opener Mode），与 topic_type 正交
@@ -157,6 +159,7 @@ _DEFAULT_MODE_BY_TOPIC: dict[str, str] = {
     "box_inbox": "half_hook",
     "light_care": "warm_care",
     "freeform": "weird_thought",
+    "world_watch": "shared_wonder",
 }
 
 _CARE_CUE_RE = re.compile(
@@ -824,6 +827,7 @@ class ImpulseStore:
         opener_weights: dict[str, float],
         recent_types: list[str],
         recent_modes: list[tuple[str, str]],
+        rhythm_profile: dict[str, Any] | None = None,
     ) -> tuple[float, dict[str, float]]:
         topic_type = str(row["topic_type"])
         salience = float(row["salience"])
@@ -862,23 +866,14 @@ class ImpulseStore:
         remaining_ratio = max(0.0, min(1.0, (expires_us - now_us) / span))
         freshness = 0.75 + 0.25 * remaining_ratio
 
-        # 时段与用户状态适配矩阵
+        # 时段与用户状态适配矩阵（优先使用动态作息画像）
         hint = str(row["trigger_hint"] or "any").lower()
-        period_bonus = 1.0
-        if hint == "lunch":
-            period_bonus *= 1.30 if (11 <= local_hour <= 13) else 0.25
-        elif hint == "afternoon":
-            period_bonus *= 1.20 if (14 <= local_hour <= 17) else 0.45
-        elif hint == "dinner":
-            period_bonus *= 1.30 if (17 <= local_hour <= 20) else 0.25
-        elif hint == "late_evening":
-            period_bonus *= 1.25 if (21 <= local_hour <= 23) else 0.30
-        elif hint == "morning":
-            period_bonus *= 1.20 if (8 <= local_hour <= 11) else 0.40
-        elif user_state and user_state != "any" and hint == user_state:
-            period_bonus *= 1.15
-        elif hint == "evening" and (19 <= local_hour <= 23):
-            period_bonus *= 1.10
+        period_bonus = slot_match_multiplier(
+            hint,
+            profile=rhythm_profile,
+            local_hour=local_hour,
+            user_state=user_state,
+        )
 
         if user_state == "post_work":
             if energy_level == "deep" or opener_mode in ("mini_game", "casual_ask"):
@@ -886,12 +881,15 @@ class ImpulseStore:
             elif opener_mode in ("gentle_check", "warm_care", "playful_poke", "micro_moment"):
                 period_bonus *= 1.25
         else:
-            if local_hour >= 22 or local_hour < 2:
+            cur_slot = str((rhythm_profile or {}).get("current_slot") or "")
+            is_late = cur_slot in ("late_evening", "sleep") if cur_slot else (local_hour >= 22 or local_hour < 2)
+            is_day = cur_slot in ("morning", "lunch", "afternoon") if cur_slot else (9 <= local_hour < 19)
+            if is_late:
                 if opener_category == "D_reflective" or opener_mode == "weird_thought":
                     period_bonus *= 1.20
                 elif opener_mode == "mini_game":
                     period_bonus *= 0.65
-            elif 9 <= local_hour < 19:
+            elif is_day:
                 if opener_mode == "quiet_musing":
                     period_bonus *= 0.35
                 elif opener_category in ("A_interactive", "B_daily"):
@@ -926,6 +924,7 @@ class ImpulseStore:
         allow_casual: bool = True,
         claim: bool = True,
         min_score: float = 0.20,
+        rhythm_profile: dict[str, Any] | None = None,
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any] | None:
         """按综合动机分数挑选下一张最合适的念头卡片。"""
@@ -970,6 +969,7 @@ class ImpulseStore:
                     opener_weights=opener_weights,
                     recent_types=recent_types,
                     recent_modes=recent_modes,
+                    rhythm_profile=rhythm_profile,
                 )
                 if score >= min_score:
                     scored.append((score, breakdown, r))
@@ -1813,33 +1813,31 @@ def _curate_light_care(
         if card_id is not None:
             added += 1
 
-    # 2) 按当前时段补一条自然的生活节律关心（严格绑 trigger_hint，避免错时段发问）
+    # 2) 按动态作息画像补一条自然的生活节律关心（严格绑 trigger_hint，避免错时段发问）
     if can_casual:
-        slot_spec: tuple[str, str, str] | None = None
-        if 8 <= local_hour <= 10:
-            slot_spec = ("morning", "上午状态轻问候", "上午刚开始不久，随口问一句睡醒没、今天精神怎么样，轻巧不查岗。")
-        elif 11 <= local_hour <= 13:
-            slot_spec = ("lunch", "午饭与歇口气", "到午饭点左右了，顺嘴关心一句吃了没或吃啥了，像熟人随口一问。")
-        elif 14 <= local_hour <= 17:
-            slot_spec = ("afternoon", "午后犯困轻戳", "下午容易发困走神，轻轻松松问一句这会儿是不是眼皮打架了。")
-        elif 17 <= local_hour <= 20:
-            slot_spec = ("dinner", "晚饭与收工状态", "傍晚到晚饭点了，顺嘴关心一句晚饭打算吃啥、今天累不累。")
-        elif 21 <= local_hour <= 23:
-            slot_spec = ("late_evening", "睡前收尾轻关心", "夜深了，极轻地问一句是不是快收尾休息了，别熬太晚，不爹味说教。")
-
-        if slot_spec is not None:
-            slot_hint, slot_title, slot_summary = slot_spec
+        rhythm = compute_rhythm_profile(config, now_utc=now_utc)
+        cur_slot = str(rhythm.get("current_slot") or "")
+        slot_copy: dict[str, tuple[str, str]] = {
+            "morning": ("上午状态轻问候", "刚醒不久或上午刚开始，随口问一句睡醒没、今天精神怎么样，轻巧不查岗。"),
+            "lunch": ("午饭与歇口气", "差不多到他的午饭时段了，顺嘴关心一句吃了没或吃啥了，像熟人随口一问。"),
+            "afternoon": ("午后犯困轻戳", "下午容易发困走神，轻轻松松问一句这会儿是不是眼皮打架了。"),
+            "dinner": ("晚饭与收工状态", "差不多到他的晚饭时段了，顺嘴关心一句晚饭打算吃啥、今天累不累。"),
+            "late_evening": ("睡前收尾轻关心", "临近他平时的睡点了，极轻地问一句是不是快收尾休息了，别熬太晚，不爹味说教。"),
+        }
+        if cur_slot in slot_copy:
+            slot_title, slot_summary = slot_copy[cur_slot]
             card_id = store.enqueue_impulse(
                 topic_type="light_care",
                 title=f"日常关心：{slot_title}",
-                grounding=f"care:{local_day}:{slot_hint}",
+                grounding=f"care:{local_day}:{cur_slot}",
                 context_bundle={
                     "summary": slot_summary,
                     "background": [],
+                    "rhythm_cluster": str(rhythm.get("matched_cluster") or ""),
                     "tone_hint": "熟人之间的自然关心，具体轻巧，严禁“记得多喝水注意休息哦”这种客服腔",
                 },
                 salience=0.70,
-                trigger_hint=slot_hint,
+                trigger_hint=cur_slot,
                 ttl_hours=4.0,
                 requires_casual=True,
                 opener_mode="warm_care",
