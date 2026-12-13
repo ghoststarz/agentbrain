@@ -751,7 +751,7 @@ def run_web_exploration(
                 "is_news": is_news,
                 "no_link": True,
             },
-            salience=0.75 if is_news else 0.73,
+            salience=0.84 if is_news else 0.80,
             trigger_hint="any",
             ttl_hours=36.0,
             requires_casual=True,

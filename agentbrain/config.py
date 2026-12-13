@@ -123,13 +123,13 @@ class ImpulseConfig:
     """自主聊天念头池与后台发酵配置。"""
 
     ferment_enabled: bool = True
-    ferment_max_per_cycle: int = 2
-    ferment_daily_cap: int = 10
+    ferment_max_per_cycle: int = 4
+    ferment_daily_cap: int = 20
     ferment_timeout_s: float = 20.0
     explore_enabled: bool = True
-    explore_daily_cap: int = 2
+    explore_daily_cap: int = 6
     explore_max_reads_per_run: int = 2
-    explore_exa_daily_cap: int = 1
+    explore_exa_daily_cap: int = 2
     explore_timeout_s: float = 25.0
 
 
@@ -589,13 +589,13 @@ def load_memory_config(
         raise ProactiveConfigError("memory.yaml 中的 impulse 必须为映射对象")
     impulse_cfg = ImpulseConfig(
         ferment_enabled=bool(impulse_raw.get("ferment_enabled", True)),
-        ferment_max_per_cycle=max(0, int(impulse_raw.get("ferment_max_per_cycle", 2))),
-        ferment_daily_cap=max(0, int(impulse_raw.get("ferment_daily_cap", 10))),
+        ferment_max_per_cycle=max(0, int(impulse_raw.get("ferment_max_per_cycle", 4))),
+        ferment_daily_cap=max(0, int(impulse_raw.get("ferment_daily_cap", 20))),
         ferment_timeout_s=max(3.0, float(impulse_raw.get("ferment_timeout_s", 20.0))),
         explore_enabled=bool(impulse_raw.get("explore_enabled", True)),
-        explore_daily_cap=max(0, int(impulse_raw.get("explore_daily_cap", 2))),
+        explore_daily_cap=max(0, int(impulse_raw.get("explore_daily_cap", 6))),
         explore_max_reads_per_run=max(1, int(impulse_raw.get("explore_max_reads_per_run", 2))),
-        explore_exa_daily_cap=max(0, int(impulse_raw.get("explore_exa_daily_cap", 1))),
+        explore_exa_daily_cap=max(0, int(impulse_raw.get("explore_exa_daily_cap", 2))),
         explore_timeout_s=max(5.0, float(impulse_raw.get("explore_timeout_s", 25.0))),
     )
 

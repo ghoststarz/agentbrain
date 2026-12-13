@@ -266,12 +266,12 @@ class ProactiveRunner:
                 self._last_impulse_curate_utc = now_curate_utc
             except Exception:
                 pass
-        # 后台静默全球网页漫游（每 6 小时最多试一次，受 explore_daily_cap 每日硬顶保护）
+        # 后台静默全球网页漫游（每 2 小时最多试一次，受 explore_daily_cap 每日硬顶保护）
         if (
             self.config.memory.impulse.explore_enabled
             and (
                 self._last_web_explore_utc is None
-                or (now_curate_utc - self._last_web_explore_utc).total_seconds() >= 6 * 3600
+                or (now_curate_utc - self._last_web_explore_utc).total_seconds() >= 2 * 3600
             )
         ):
             try:

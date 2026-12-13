@@ -198,7 +198,12 @@ VALID_FEEDBACK_OUTCOMES = frozenset({
 VALID_THREAD_STAGES = frozenset({"seed", "active", "resolved"})
 
 _META_NOISE_RE = re.compile(
-    r"触发器|（空）|\(空\)|插件|预算|ticker|NO_REPLY|\[内部触发|\[IMPORTANT:|\[INTERNAL NOTIFICATION",
+    r"触发器|（空）|\(空\)|插件|预算|ticker|NO_REPLY|\[内部触发|\[IMPORTANT:|\[INTERNAL NOTIFICATION|<USER_REQUEST>",
+    re.IGNORECASE,
+)
+# 过滤不适合丢进 QQ 闲聊的工程指令、论文术语与过时进行时
+_WORK_CMD_NOISE_RE = re.compile(
+    r"(?:^|\s)1[、.]\s*.*2[、.]|改稿|按现在修改后的版本|全量测试|后台跑|提交\s*main|重启\s*mem-broker|pytest|git\s+push|markdown|空间门控|射电",
     re.IGNORECASE,
 )
 _STATE_SECTION_KEY_RE = re.compile(r"^<!--\s*section_key:\s*(.+?)\s*-->$")
@@ -895,6 +900,7 @@ class ImpulseStore:
                 elif opener_category in ("A_interactive", "B_daily"):
                     period_bonus *= 1.12
 
+        ferment_bonus = 1.18 if row["fermented_at_us"] is not None else 1.0
         score = round(
             salience
             * type_weight
@@ -902,7 +908,8 @@ class ImpulseStore:
             * diversity_penalty
             * opener_diversity
             * freshness
-            * period_bonus,
+            * period_bonus
+            * ferment_bonus,
             4,
         )
         breakdown = {
@@ -913,6 +920,7 @@ class ImpulseStore:
             "opener_diversity": round(opener_diversity, 3),
             "freshness": round(freshness, 3),
             "period_bonus": round(period_bonus, 3),
+            "ferment_bonus": round(ferment_bonus, 3),
         }
         return score, breakdown
 
@@ -1382,7 +1390,7 @@ def _curate_ongoing_threads(
                 "thread_stage": str(thread["stage"]),
                 "mention_count": int(thread.get("mention_count") or 0),
             },
-            salience=0.72,
+            salience=0.58,
             trigger_hint="idle",
             ttl_hours=72.0,
             requires_casual=(thread.get("source") == "wander"),
@@ -1441,7 +1449,7 @@ def _curate_memory_echoes(
         buckets: dict[str, list[tuple[int, sqlite3.Row]]] = {"far": [], "mid": [], "near": []}
         for r in rows:
             body = _clean_snippet(str(r["content"] or ""), 150)
-            if len(body) < 12 or _META_NOISE_RE.search(body):
+            if len(body) < 12 or _META_NOISE_RE.search(body) or _WORK_CMD_NOISE_RE.search(body):
                 continue
             entry_date = str(r["entry_date"])
             try:
@@ -1492,7 +1500,7 @@ def _curate_memory_echoes(
                     "age_days": age_days,
                     "ledger": str(r["ledger"]),
                 },
-                salience=0.76 if r["kind"] == "wander" else 0.70,
+                salience=0.66 if r["kind"] == "wander" else 0.62,
                 trigger_hint="any",
                 ttl_hours=48.0,
                 requires_casual=(str(r["ledger"]) in ("private", "lifelog")),
@@ -1549,7 +1557,7 @@ def _curate_cross_channel_events(
             user_part = _USER_PREFIX_RE.sub("", user_part).strip()
             user_part = _CODE_FENCE_RE.sub(" [代码片段] ", user_part)
             snippet = _clean_snippet(user_part, 110)
-            if len(snippet) < 8:
+            if len(snippet) < 8 or _WORK_CMD_NOISE_RE.search(snippet):
                 continue
 
             should_casual, reason = should_recall_diary(snippet, config=config)
@@ -1557,6 +1565,9 @@ def _curate_cross_channel_events(
                 continue
 
             is_work = reason == "focused_work"
+            if is_work:
+                # 专注工作指令不原样搬到 QQ 闲聊（交由 light_care 轻关心承接）
+                continue
             client_name = str(r["client"] or "unknown")
             client_lower = client_name.lower()
             if client_lower.startswith(("agy", "antigravity", "codex")):
@@ -1649,7 +1660,7 @@ def _curate_box_and_daily(
                     ).fetchall()
                 for r in rows:
                     body = _clean_snippet(str(r["content"] or ""), 130)
-                    if len(body) < 10 or _META_NOISE_RE.search(body):
+                    if len(body) < 10 or _META_NOISE_RE.search(body) or _WORK_CMD_NOISE_RE.search(body):
                         continue
                     card_id = store.enqueue_impulse(
                         topic_type="daily_detail",
@@ -1659,9 +1670,9 @@ def _curate_box_and_daily(
                             "summary": f"[{r['entry_date']}] {body}",
                             "background": [],
                         },
-                        salience=0.55,  # 略低于跨端/旧事回响/持续线索，让新活水优先
+                        salience=0.50,  # 仅作兜底，让新鲜事/关心/熟念头优先
                         trigger_hint="idle",
-                        ttl_hours=24.0,
+                        ttl_hours=12.0,
                         requires_casual=True,
                         now_utc=now_utc,
                     )
@@ -1716,7 +1727,7 @@ def _curate_freeform_slots(
                 "background": [],
                 "is_freeform": True,
             },
-            salience=0.68,
+            salience=0.60,
             trigger_hint="any",
             ttl_hours=24.0,
             requires_casual=True,
@@ -1802,7 +1813,7 @@ def _curate_light_care(
                 "background": [],
                 "tone_hint": "像熟人顺嘴惦记一句近况或好点没，温暖具体、绝不写成客服关怀或建议清单",
             },
-            salience=0.76,
+            salience=0.78,
             trigger_hint="any",
             ttl_hours=36.0,
             requires_casual=False,
@@ -1836,7 +1847,7 @@ def _curate_light_care(
                     "rhythm_cluster": str(rhythm.get("matched_cluster") or ""),
                     "tone_hint": "熟人之间的自然关心，具体轻巧，严禁“记得多喝水注意休息哦”这种客服腔",
                 },
-                salience=0.70,
+                salience=0.74,
                 trigger_hint=cur_slot,
                 ttl_hours=4.0,
                 requires_casual=True,
