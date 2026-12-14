@@ -1859,6 +1859,18 @@ class BrokerService:
             want_news=want_news,
         )
 
+    def impulse_world(self, payload: dict[str, Any], *, can_casual: bool = False) -> dict[str, Any]:
+        """GET /v1/impulse/world：返回近期自主上网看过的内容与我的想法清单。"""
+        if self.config.memory.diary_gate and not can_casual:
+            return {"ok": True, "items": []}
+        try:
+            limit = max(1, min(30, int(payload.get("limit", 10))))
+            days = max(1, min(30, int(payload.get("days", 7))))
+        except (TypeError, ValueError) as exc:
+            raise ServiceError(400, "invalid_request", f"invalid world parameter: {exc}") from exc
+        items = self._impulse_store().list_world_watch(limit=limit, days=days)
+        return {"ok": True, "count": len(items), "items": items}
+
     def impulse_pool(self, payload: dict[str, Any], *, can_casual: bool = False) -> dict[str, Any]:
         """GET /v1/impulse/pool：返回念头池、持续线索与反馈权重快照。"""
         allow_casual = bool(can_casual or not self.config.memory.diary_gate)
@@ -2282,6 +2294,11 @@ class BrokerHTTPHandler(BaseHTTPRequestHandler):
                 qs = parse_qs(parsed_url.query, keep_blank_values=False)
                 params = {k: v[-1] for k, v in qs.items() if v}
                 self._send_json(200, svc.impulse_pool(params, can_casual=identity.can_casual))
+                return
+            if method == "GET" and path == "/v1/impulse/world":
+                qs = parse_qs(parsed_url.query, keep_blank_values=False)
+                params = {k: v[-1] for k, v in qs.items() if v}
+                self._send_json(200, svc.impulse_world(params, can_casual=identity.can_casual))
                 return
             if method == "GET" and path == "/v1/rhythm":
                 qs = parse_qs(parsed_url.query, keep_blank_values=False)

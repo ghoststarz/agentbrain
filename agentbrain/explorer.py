@@ -148,12 +148,29 @@ def _explorer_state_path(config: AppConfig) -> Path:
     return config.broker.state_dir / f"{config.memory.profile}_explorer.json"
 
 
+def _interest_similar(a: str, b: str) -> bool:
+    """判断两个兴趣词是否高度相近（避免鸣沙/鸣沙声学/沙丘声学反复扎堆）。"""
+    ca = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", str(a or "")).lower()
+    cb = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", str(b or "")).lower()
+    if not ca or not cb:
+        return False
+    if ca in cb or cb in ca:
+        return True
+    if len(ca) < 2 or len(cb) < 2:
+        return ca == cb
+    ba = {ca[i : i + 2] for i in range(len(ca) - 1)}
+    bb = {cb[i : i + 2] for i in range(len(cb) - 1)}
+    return (len(ba & bb) / max(1, min(len(ba), len(bb)))) >= 0.45
+
+
 def _load_explorer_state(config: AppConfig) -> dict[str, Any]:
     path = _explorer_state_path(config)
     base: dict[str, Any] = {
         "seen_urls": {},
         "daily_stats": {},
         "interests": list(_DEFAULT_INTEREST_SEEDS),
+        "derived_interests": [],
+        "recent_topics": [],
         "cursor": 0,
     }
     if not path.is_file():
@@ -163,12 +180,71 @@ def _load_explorer_state(config: AppConfig) -> dict[str, Any]:
         if isinstance(raw, dict):
             base["seen_urls"] = raw.get("seen_urls") if isinstance(raw.get("seen_urls"), dict) else {}
             base["daily_stats"] = raw.get("daily_stats") if isinstance(raw.get("daily_stats"), dict) else {}
-            if isinstance(raw.get("interests"), list) and raw["interests"]:
-                base["interests"] = [str(x).strip() for x in raw["interests"] if str(x).strip()][:24]
+            # 始终保留基础核心兴趣，延伸词单独放在低权重池中
+            if isinstance(raw.get("derived_interests"), list):
+                base["derived_interests"] = [
+                    str(x).strip() for x in raw["derived_interests"] if str(x).strip()
+                ][:8]
+            if isinstance(raw.get("recent_topics"), list):
+                base["recent_topics"] = [
+                    str(x).strip() for x in raw["recent_topics"] if str(x).strip()
+                ][:8]
             base["cursor"] = int(raw.get("cursor") or 0)
     except Exception:  # noqa: BLE001
         _LOGGER.debug("explorer state read failed, resetting", exc_info=True)
     return base
+
+
+def _explore_log_path(config: AppConfig) -> Path:
+    """用户可直接打开阅读的自主上网见闻与想法笔记（位于 10_Working/EXPLORE_LOG.md）。"""
+    return config.profile_dir / "10_Working" / "EXPLORE_LOG.md"
+
+
+def _append_explore_log(
+    config: AppConfig,
+    *,
+    now_utc: dt.datetime,
+    title: str,
+    spark: str,
+    is_news: bool,
+) -> None:
+    """把消化好的见闻和我的想法追加到可读 Markdown 文件（fail-open，绝不含链接）。"""
+    log_path = _explore_log_path(config)
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        local_dt = now_utc.astimezone()
+        day_header = f"## {local_dt.strftime('%Y-%m-%d')}"
+        time_s = local_dt.strftime("%H:%M")
+        tag = "新闻" if is_news else "漫游"
+        entry_block = f"- **[{time_s} · {tag}] {title}**\n  {spark}\n"
+
+        if not log_path.is_file():
+            content = (
+                "---\n"
+                "type: working\n"
+                "title: 上网见闻与想法\n"
+                "summary: Lily 自主上网翻到的新鲜事与随手想法（自动记录，按日归档）\n"
+                "---\n\n"
+                "# 上网见闻与想法\n\n"
+                f"{day_header}\n\n"
+                f"{entry_block}"
+            )
+        else:
+            existing = log_path.read_text(encoding="utf-8", errors="replace")
+            if day_header in existing:
+                idx = existing.index(day_header) + len(day_header)
+                # 插到当天日期标题下方，最新在最上面方便翻看
+                content = existing[:idx] + "\n\n" + entry_block + existing[idx:].lstrip("\r\n")
+            else:
+                marker = "# 上网见闻与想法"
+                if marker in existing:
+                    idx = existing.index(marker) + len(marker)
+                    content = existing[:idx] + f"\n\n{day_header}\n\n{entry_block}\n" + existing[idx:].lstrip("\r\n")
+                else:
+                    content = existing.rstrip() + f"\n\n{day_header}\n\n{entry_block}"
+        log_path.write_text(content, encoding="utf-8")
+    except OSError:
+        _LOGGER.debug("append EXPLORE_LOG.md failed (ignored)", exc_info=True)
 
 
 def _save_explorer_state(config: AppConfig, state: dict[str, Any], *, now_utc: dt.datetime) -> None:
@@ -512,7 +588,9 @@ def _plan_exploration_topic(
     model_caller: Callable[[AppConfig, str, str], dict[str, Any]] | None,
 ) -> tuple[str, list[str], bool]:
     """决定这次自己想翻什么：优先后台模型按我的好奇心规划，无模型时走种子轮换。"""
-    interests = list(state.get("interests") or _DEFAULT_INTEREST_SEEDS)
+    core_interests = list(_DEFAULT_INTEREST_SEEDS)
+    derived = list(state.get("derived_interests") or [])
+    recent_topics = list(state.get("recent_topics") or [])
     idx = int(state.get("cursor") or 0) % len(_FALLBACK_TOPICS)
     fb_primary, fb_fallbacks, fb_news = _FALLBACK_TOPICS[idx]
     is_news = want_news or fb_news
@@ -534,12 +612,16 @@ def _plan_exploration_topic(
         '{"primary_query": "<最贴合话题的自然语种搜索词>", '
         '"fallback_queries": ["<如果第一语种搜不到好内容，换另一种语种意译补查的词，如英文或日文>"], '
         '"is_news": true/false}\n'
-        "要求：不按类型写死语种；搜索词具体有趣，避开财经炒股、低俗八卦和纯广告。"
+        "要求：不按类型写死语种；搜索词具体有趣，避开财经炒股、低俗八卦和纯广告；"
+        "必须主动换换口味，严禁连续围绕最近刚看过的同一个主题打转。"
     )
+    derived_hint = f"\n低权重延伸灵感（偶尔参考，不要沉迷）：{', '.join(derived[:2])}" if derived else ""
+    avoid_hint = f"\n最近刚看过的主题（本次必须避开相近方向，换点新鲜的）：{', '.join(recent_topics[:6])}" if recent_topics else ""
     user_prompt = (
         f"本次倾向：{'翻一条全球范围有趣的新鲜新闻/动态' if want_news else '纯按我的好奇心随便翻点好玩内容'}\n"
-        f"我目前的兴趣池：{', '.join(interests[:10])}\n"
-        "你也可以完全跳出兴趣池，随兴想一个让人眼前一亮的冷门好奇心。"
+        f"基础兴趣方向：{', '.join(core_interests)}"
+        f"{derived_hint}{avoid_hint}\n"
+        "鼓励完全跳出旧方向，随兴想一个让人眼前一亮的冷门好奇心或完全不同领域的全球新鲜事。"
     )
     try:
         res = model_caller(config, sys_prompt, user_prompt)
@@ -736,6 +818,14 @@ def run_web_exploration(
         digested = _digest_article_to_card(config, item, model_caller=active_model_caller)
         if digested is None:
             continue
+        if target_store.has_similar_recent_world_watch(
+            digested["title"],
+            digested["spark"],
+            days=3,
+            now_utc=now_dt,
+        ):
+            _LOGGER.debug("explorer skipped similar recent world_watch: %s", digested["title"])
+            continue
 
         url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
         opener_mode = digested["opener_mode"]
@@ -773,9 +863,21 @@ def run_web_exploration(
             )
             added += 1
             day_stat["added"] = int(day_stat.get("added") or 0) + 1
+            _append_explore_log(
+                config,
+                now_utc=now_dt,
+                title=digested["title"],
+                spark=digested["spark"],
+                is_news=is_news,
+            )
+            recent_topics = list(state.get("recent_topics") or [])
+            if digested["title"] not in recent_topics:
+                state["recent_topics"] = ([digested["title"]] + recent_topics)[:8]
             new_int = str(digested.get("new_interest") or "").strip()
-            if new_int and new_int not in state["interests"]:
-                state["interests"] = ([new_int] + state["interests"])[:24]
+            derived = list(state.get("derived_interests") or [])
+            if new_int and not any(_interest_similar(new_int, old) for old in derived + list(_DEFAULT_INTEREST_SEEDS)):
+                # 延伸词低权重追加到队尾，最多保留 8 个，绝不霸占核心兴趣前排
+                state["derived_interests"] = (derived + [new_int])[-8:]
 
     _save_explorer_state(config, state, now_utc=now_dt)
     return {

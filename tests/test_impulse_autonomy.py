@@ -194,9 +194,11 @@ def test_diversity_cooldown_and_feedback_weights(tmp_path: Path) -> None:
     assert second is not None and second["topic_type"] == "memory_echo"
     assert second["score_breakdown"]["diversity_penalty"] == 1.15
 
-    # 反馈闭环：replied_deep 提权，ignored 降权，silent 不惩罚
+    # 反馈闭环：replied_deep 提权，重复调用同一 impulse_id 幂等不刷权，ignored 降权，silent 不惩罚
     fb1 = istore.record_feedback(impulse_id=id_e1, outcome="replied_deep", now_utc=now_utc)
     assert fb1["ok"] is True and fb1["new_weight"] > 1.0
+    fb1_dup = istore.record_feedback(impulse_id=id_e1, outcome="replied_deep", now_utc=now_utc)
+    assert fb1_dup["duplicate"] is True and fb1_dup["new_weight"] == fb1["new_weight"]
     fb2 = istore.record_feedback(impulse_id=id_d1, outcome="ignored", now_utc=now_utc)
     assert fb2["ok"] is True and fb2["new_weight"] < 1.0
     before_silent = fb1["new_weight"]

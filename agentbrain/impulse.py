@@ -1089,6 +1089,27 @@ class ImpulseStore:
 
             topic_type = str(row["topic_type"])
             opener_mode, _meta = resolve_opener_meta(row["opener_mode"], topic_type)
+            prev_status = str(row["status"] or "")
+            # 幂等防重：同一张卡已结算过同态/终态反馈时，不再重复刷爆权重
+            if prev_status in VALID_FEEDBACK_OUTCOMES:
+                fb_cur = conn.execute(
+                    "SELECT weight FROM topic_feedback WHERE topic_type = ?",
+                    (topic_type,),
+                ).fetchone()
+                ofb_cur = conn.execute(
+                    "SELECT weight FROM opener_feedback WHERE opener_mode = ?",
+                    (opener_mode,),
+                ).fetchone()
+                return {
+                    "ok": True,
+                    "duplicate": True,
+                    "impulse_id": int(impulse_id),
+                    "topic_type": topic_type,
+                    "opener_mode": opener_mode,
+                    "outcome": prev_status,
+                    "new_weight": float(fb_cur["weight"]) if fb_cur is not None else 1.0,
+                    "new_opener_weight": float(ofb_cur["weight"]) if ofb_cur is not None else 1.0,
+                }
             if clean_sent:
                 conn.execute(
                     """
@@ -1206,6 +1227,91 @@ class ImpulseStore:
         if seeded_thread:
             res["seeded_thread"] = seeded_thread
         return res
+
+    def list_world_watch(self, *, limit: int = 10, days: int = 7) -> list[dict[str, Any]]:
+        """列出近期自主上网看过的内容与我的想法（供 /auto seen 随时查看）。"""
+        now_dt = ensure_utc(self.clock.now_utc())
+        cutoff_us = dt_to_us(now_dt - dt.timedelta(days=max(1, int(days))))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, title, opener_mode, status, created_at_us, dispatched_at_us, context_bundle_json
+                FROM impulse_pool
+                WHERE topic_type = 'world_watch'
+                  AND created_at_us >= ?
+                ORDER BY created_at_us DESC, id DESC
+                LIMIT ?
+                """,
+                (cutoff_us, max(1, min(30, int(limit)))),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                bundle = json.loads(str(r["context_bundle_json"] or "{}"))
+                if not isinstance(bundle, dict):
+                    bundle = {}
+            except json.JSONDecodeError:
+                bundle = {}
+            ferm = bundle.get("fermented") if isinstance(bundle.get("fermented"), dict) else {}
+            spark = str(ferm.get("spark") or bundle.get("summary") or "").strip()
+            created_str = dt.datetime.fromtimestamp(int(r["created_at_us"]) / 1_000_000).strftime("%m-%d %H:%M")
+            out.append({
+                "id": int(r["id"]),
+                "title": str(r["title"]),
+                "spark": spark,
+                "status": str(r["status"]),
+                "is_news": bool(bundle.get("is_news")),
+                "created_at": created_str,
+                "shared": bool(r["dispatched_at_us"]),
+            })
+        return out
+
+    def has_similar_recent_world_watch(
+        self,
+        title: str,
+        spark: str,
+        *,
+        days: int = 3,
+        threshold: float = 0.42,
+        now_utc: dt.datetime | None = None,
+    ) -> bool:
+        """检查近 N 天是否已有高度相似的 world_watch 卡片（防止同一事件换媒体重复入池）。"""
+        now_dt = ensure_utc(now_utc or self.clock.now_utc())
+        cutoff_us = dt_to_us(now_dt - dt.timedelta(days=max(1, int(days))))
+
+        def _bigrams(s: str) -> set[str]:
+            clean = _DEDUPE_CLEAN_RE.sub("", str(s or "")).lower()
+            if len(clean) < 2:
+                return set()
+            return {clean[i : i + 2] for i in range(len(clean) - 1)}
+
+        cand_set = _bigrams(f"{title} {spark}")
+        if len(cand_set) < 4:
+            return False
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT title, context_bundle_json FROM impulse_pool
+                WHERE topic_type = 'world_watch' AND created_at_us >= ?
+                ORDER BY created_at_us DESC LIMIT 30
+                """,
+                (cutoff_us,),
+            ).fetchall()
+        for r in rows:
+            try:
+                bundle = json.loads(str(r["context_bundle_json"] or "{}"))
+            except json.JSONDecodeError:
+                bundle = {}
+            ferm = bundle.get("fermented") if isinstance(bundle, dict) and isinstance(bundle.get("fermented"), dict) else {}
+            other_text = f"{r['title']} {ferm.get('spark') or bundle.get('summary') or ''}"
+            other_set = _bigrams(other_text)
+            if not other_set:
+                continue
+            overlap = len(cand_set & other_set) / max(1, min(len(cand_set), len(other_set)))
+            if overlap >= threshold:
+                return True
+        return False
 
     def snapshot(
         self,
