@@ -108,6 +108,104 @@ _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 _DEPRECATED_LINE_RE = re.compile(r"(?m)^\s*>\s*已废止[^\n]*\n?")
 _TAIL_META_SECTIONS_RE = re.compile(r"(?ms)^##\s*(?:关联|来源)[^\n]*\n.*?(?=^##\s|\Z)")
 _MULTI_NL_RE = re.compile(r"\n{3,}")
+_PREVIEW_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_PREVIEW_ASCII_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
+_MAX_PREVIEW_SECTION_KEYS = 120
+
+
+def _preview_grams(text: str) -> set[str]:
+    """提取 CJK 二元组与长度>=2 的 ASCII 词，用于小节级相关性打分。"""
+    sample = str(text or "").lower()
+    grams: set[str] = set()
+    for run in _PREVIEW_CJK_RUN_RE.findall(sample):
+        if len(run) == 1:
+            grams.add(run)
+        else:
+            for i in range(len(run) - 1):
+                grams.add(run[i : i + 2])
+    for tok in _PREVIEW_ASCII_TOKEN_RE.findall(sample):
+        grams.add(tok)
+    return grams
+
+
+def _parse_preview_sections(body_with_keys: str) -> list[tuple[str, str, str]]:
+    """从已剥离 frontmatter / 已废止 / 关联来源 的正文中解析 ### 小节，返回 [(heading, key, clean_body)]。"""
+    sections: list[tuple[str, str, str]] = []
+    cur_heading: str | None = None
+    cur_key = ""
+    buf: list[str] = []
+
+    def _flush() -> None:
+        if cur_heading is None:
+            return
+        sec_text = _HTML_COMMENT_RE.sub("", "\n".join(buf))
+        sec_text = _MULTI_NL_RE.sub("\n\n", sec_text).strip()
+        sections.append((cur_heading, cur_key, sec_text))
+
+    for line in body_with_keys.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("### "):
+            _flush()
+            cur_heading = stripped[4:].strip()
+            cur_key = ""
+            buf = []
+            continue
+        if cur_heading is not None:
+            if not cur_key:
+                m = _SECTION_KEY_COMMENT_RE.match(stripped)
+                if m:
+                    cur_key = m.group(1).strip()
+                    continue
+            buf.append(line)
+    _flush()
+    return sections
+
+
+def _select_relevant_sections_body(
+    sections: list[tuple[str, str, str]],
+    query_text: str,
+    body_budget: int,
+) -> str:
+    """按当前对话事件相关性挑选最匹配的 ### 小节正文；无命中时返回空串由调用方回退。"""
+    q_grams = _preview_grams(query_text)
+    if not q_grams or not sections or body_budget < 80:
+        return ""
+
+    scored: list[tuple[float, int, str, str, str]] = []
+    for idx, (heading, key, sec_body) in enumerate(sections):
+        if not sec_body:
+            continue
+        key_leaf = key.split(".", 1)[-1] if "." in key else key
+        h_hits = len(_preview_grams(heading) & q_grams)
+        k_hits = len(_preview_grams(key_leaf) & q_grams) if key_leaf else 0
+        b_grams = _preview_grams(sec_body[:400])
+        b_hits = len(b_grams & q_grams)
+        if h_hits == 0 and k_hits == 0 and b_hits < 2:
+            continue
+        # 标题与 section_key 命中高权重，正文命中按 sqrt 长度归一防长段落垄断
+        score = k_hits * 3.0 + h_hits * 2.0 + (b_hits / ((len(b_grams) + 4) ** 0.5)) * 2.5
+        scored.append((score, idx, heading, key, sec_body))
+
+    if not scored:
+        return ""
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    chosen_blocks: list[str] = []
+    used = 0
+    for _score, _idx, heading, key, sec_body in scored[:6]:
+        header = f"### {heading} ({key})" if key else f"### {heading}"
+        block = f"{header}\n{sec_body}"
+        sep_len = 2 if chosen_blocks else 0
+        remain = body_budget - used - sep_len
+        if remain < len(header) + 24:
+            if not chosen_blocks and remain > 20:
+                chosen_blocks.append(block[: remain - 1].rstrip() + "…")
+            break
+        if len(block) > remain:
+            block = block[: remain - 1].rstrip() + "…"
+        chosen_blocks.append(block)
+        used += len(block) + sep_len
+    return "\n\n".join(chosen_blocks)
 
 
 def _extract_soul_for_diary(raw_soul: str) -> str:
@@ -125,9 +223,14 @@ def _extract_soul_for_diary(raw_soul: str) -> str:
     return text or raw_soul.strip()
 
 
-def _extract_clean_note_preview(raw_text: str, max_body_chars: int) -> str:
+def _extract_clean_note_preview(
+    raw_text: str,
+    max_body_chars: int,
+    *,
+    query_text: str = "",
+) -> str:
     """剥离 YAML frontmatter 垃圾（海量 keys / source_refs）、已废止行与尾部关联/来源，
-    提取极简 title/summary + 全部已有 section_key 清单 + 干净正文预览。
+    提取极简 title/summary + 全量已有 section_key 清单 + 按相关性挑选（或开头截取）的干净正文预览。
     """
     if not raw_text or max_body_chars <= 0:
         return ""
@@ -145,18 +248,21 @@ def _extract_clean_note_preview(raw_text: str, max_body_chars: int) -> str:
             elif not summary_val and s.lower().startswith("summary:"):
                 summary_val = s.split(":", 1)[1].strip().strip("'\"")
 
-    # 先从受管正文提取全部已有 section_key（去重保序），供模型就地更新复用
+    # 先从受管正文提取全部已有 section_key（去重保序，不再截断在 24 个），供模型就地更新复用
     seen_keys: list[str] = []
     for m in _SECTION_KEY_COMMENT_RE.finditer(body):
         k = m.group(1).strip()
         if k and k not in seen_keys:
             seen_keys.append(k)
 
-    body = _MANAGED_COMMENT_RE.sub("", body)
-    body = _DEPRECATED_LINE_RE.sub("", body)
-    body = _TAIL_META_SECTIONS_RE.sub("", body)
-    body = _HTML_COMMENT_RE.sub("", body)
-    body = _MULTI_NL_RE.sub("\n\n", body).strip()
+    body_pre = _MANAGED_COMMENT_RE.sub("", body)
+    body_pre = _DEPRECATED_LINE_RE.sub("", body_pre)
+    body_pre = _TAIL_META_SECTIONS_RE.sub("", body_pre)
+
+    parsed_sections = _parse_preview_sections(body_pre) if query_text.strip() else []
+
+    body_clean = _HTML_COMMENT_RE.sub("", body_pre)
+    body_clean = _MULTI_NL_RE.sub("\n\n", body_clean).strip()
 
     meta_lines: list[str] = []
     if title_val:
@@ -164,13 +270,21 @@ def _extract_clean_note_preview(raw_text: str, max_body_chars: int) -> str:
     if summary_val:
         meta_lines.append(f"summary: {summary_val[:120]}")
     if seen_keys:
-        meta_lines.append("section_keys: " + ", ".join(seen_keys[:24]))
+        meta_lines.append("section_keys: " + ", ".join(seen_keys[:_MAX_PREVIEW_SECTION_KEYS]))
 
     prefix = ("\n".join(meta_lines) + "\n") if meta_lines else ""
-    body_budget = max(80, max_body_chars - len(prefix))
-    if len(body) > body_budget:
-        body = body[: body_budget - 1].rstrip() + "…"
-    return (prefix + body).strip()
+    body_budget = max(120, max_body_chars - len(prefix))
+
+    selected_body = ""
+    if parsed_sections and len(parsed_sections) >= 2:
+        selected_body = _select_relevant_sections_body(parsed_sections, query_text, body_budget)
+
+    if selected_body:
+        return (prefix + selected_body).strip()
+
+    if len(body_clean) > body_budget:
+        body_clean = body_clean[: body_budget - 1].rstrip() + "…"
+    return (prefix + body_clean).strip()
 
 
 def _system_prompt(
@@ -651,7 +765,8 @@ def _collect_existing_context(
     hot_budget = min(900, max(200, budget_chars // 6))
     proj_budget = min(2400, max(0, int(budget_chars * 0.4)))
     query_terms = " ".join(ev.content[:120] for ev in events[:5]).strip()
-    query_lower = query_terms.lower()
+    section_query = " ".join(ev.content[:120] for ev in events).strip()[:2000]
+    query_lower = section_query.lower()
 
     # 0. 若 HOT.md 存在，纳入快照哈希与干净正文预览（剥离 frontmatter，受 hot_budget 约束）
     hot_path = config.profile_dir / "10_Working" / "HOT.md"
@@ -689,7 +804,7 @@ def _collect_existing_context(
             rel = f"20_LongTerm/Projects/{md_name}"
             h = sha256_text(text)
             snapshot_hashes[rel] = h
-            preview = redact_secrets(_extract_clean_note_preview(text, 800))
+            preview = redact_secrets(_extract_clean_note_preview(text, 800, query_text=section_query))
             entry = f"[{rel} sha256={h}]\n{preview}"
             if proj_used + len(entry) + 2 > proj_budget or used + len(entry) + 2 > budget_chars:
                 continue
@@ -714,8 +829,17 @@ def _collect_existing_context(
                 text = full.read_text(encoding="utf-8", errors="replace")
                 h = sha256_text(text)
                 snapshot_hashes[rel] = h
-                preview = redact_secrets(_extract_clean_note_preview(text, 600))
-                entry = f"[{rel} sha256={h}]\n{preview}"
+                header = f"[{rel} sha256={h}]\n"
+                remain_for_note = budget_chars - used - len(header) - 2
+                if remain_for_note < 160:
+                    break
+                # 多小节 Fact 页（FACT-01/02/03）给更大预算以容纳全量 section_keys + 最相关小节正文
+                base_limit = 1200 if rel.startswith("20_LongTerm/Facts/") else 600
+                note_limit = min(base_limit, remain_for_note)
+                preview = redact_secrets(
+                    _extract_clean_note_preview(text, note_limit, query_text=section_query)
+                )
+                entry = f"{header}{preview}"
                 if used + len(entry) + 2 > budget_chars:
                     break
                 snippets.append(entry)

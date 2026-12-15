@@ -68,6 +68,23 @@ def _content_jaccard(a: str, b: str, *, max_chars: int = CONTENT_SIM_MAX_CHARS) 
     return len(ga & gb) / len(ga | gb)
 
 
+def _content_containment(a: str, b: str, *, max_chars: int = CONTENT_SIM_MAX_CHARS) -> float:
+    """计算较短文本二元组在较长文本中的包含率（overlap coefficient），并做最小长度门控。
+
+    解决「同一话题一长一短（如 70 字简版 vs 280 字详版）」时 Jaccard 被长段稀释而漏召回的问题；
+    当较短段 bigram 数 < 12 或重合数 < 6 时返回 0，避免短句因虚词碰瓷产生误报。
+    """
+    ga = _text_bigrams(a, max_chars=max_chars)
+    gb = _text_bigrams(b, max_chars=max_chars)
+    smaller = min(len(ga), len(gb))
+    if smaller < 12:
+        return 0.0
+    inter = len(ga & gb)
+    if inter < 6:
+        return 0.0
+    return inter / smaller
+
+
 def discover_audit_candidates(
     config: AppConfig,
     *,
@@ -133,7 +150,15 @@ def discover_audit_candidates(
                 sec_j, body_j = active_items[j]
                 t_sim = _title_jaccard(sec_i.heading, sec_j.heading)
                 c_sim = _content_jaccard(body_i, body_j, max_chars=CONTENT_SIM_MAX_CHARS)
-                score = max(t_sim, c_sim)
+                # 包含率折算：实测同话题一长一短/改写重写时 containment 常落在 0.30~0.55，
+                # 而无关小节通常 <0.15；门控 >=0.28 后按 1.5x 映射进 [0.42, 1.0]，不破坏默认 0.45 阈值
+                raw_cont = _content_containment(
+                    f"{sec_i.heading} {body_i}",
+                    f"{sec_j.heading} {body_j}",
+                    max_chars=CONTENT_SIM_MAX_CHARS,
+                )
+                c_cont = min(1.0, raw_cont * 1.5) if raw_cont >= 0.28 else 0.0
+                score = max(t_sim, c_sim, c_cont)
                 if score >= eff_min_sim:
                     pairs.append((i, j, round(score, 4)))
 

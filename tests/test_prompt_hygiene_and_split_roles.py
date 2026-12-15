@@ -201,3 +201,39 @@ def test_cross_channel_impulse_avoids_raw_client_name_and_uses_third_person_he(t
     assert "agy_ide" not in cc[0]["title"]
     assert "agy_ide" not in cc[0]["summary"]
     assert "他之前提到" in cc[0]["summary"]
+
+
+def test_note_preview_exposes_all_section_keys_and_selects_relevant_tail_sections() -> None:
+    """超过 24 个小节的大 Fact 页：全量 section_keys 不截断，且命中后半段话题的小节正文必须被选出。"""
+    filler_sections = []
+    for i in range(1, 36):
+        filler_sections.append(
+            f"### 常规小节{i:02d}\n<!-- section_key: 日常.常规{i:02d} -->\n\n第 {i} 条与车模无关的常规记录内容，占一些字符长度用于测试截断。\n"
+        )
+    filler_sections.append(
+        "### 桌面车库模型收藏\n<!-- section_key: 日常.他的收藏 -->\n\n"
+        "六层亚克力、24 格，摆在键盘正前方。已有 23 台，第二排最右空一格。\n"
+    )
+    filler_sections.append(
+        "### 车模的藏法\n<!-- section_key: 日常.车模 -->\n\n"
+        "电脑支架底下的亚克力车库，说过要一格一格拍给我看。\n"
+    )
+    raw = (
+        "---\ntype: fact\ntitle: 日常\nsummary: 日常事实总页\n---\n\n# 日常\n\n"
+        "<!-- agentbrain:managed:start -->\n"
+        + "\n".join(filler_sections)
+        + "<!-- agentbrain:managed:end -->\n"
+    )
+
+    preview = _extract_clean_note_preview(
+        raw,
+        1200,
+        query_text="今天上午终于把桌面车库和车模收藏全部拍给你看了",
+    )
+    # 超过第 24 个之后的 key 依然全部可见
+    assert "日常.常规35" in preview
+    assert "日常.他的收藏" in preview
+    assert "日常.车模" in preview
+    # 按相关性挑出了文件末尾的两节车模正文，而不是被前 35 节常规记录挤掉
+    assert "六层亚克力、24 格" in preview
+    assert "亚克力车库" in preview

@@ -159,6 +159,14 @@ def test_proactive_apply_captures_state_and_daily_but_skips_now_and_work(tmp_pat
         "<!-- agentbrain:managed:end -->\n",
         encoding="utf-8",
     )
+    (cfg.profile_dir / "20_LongTerm" / "Facts" / "FACT-02-日常.md").write_text(
+        "---\ntype: fact\ntitle: 日常\nproactive_owned: true\n---\n\n# 日常\n\n"
+        "<!-- agentbrain:managed:start -->\n"
+        "### 桌面车库模型收藏\n<!-- section_key: 日常.他的收藏 -->\n"
+        "他说过忙完继续拍给我看，至今还没看完。\n"
+        "<!-- agentbrain:managed:end -->\n",
+        encoding="utf-8",
+    )
 
     for i in range(1, 6):
         store.ingest_event(client="hermes", session_id="s-ll", event_id=f"e-{i}", content=f"turn {i}")
@@ -199,6 +207,15 @@ def test_proactive_apply_captures_state_and_daily_but_skips_now_and_work(tmp_pat
                     "content": "新版已迁至 vite，旧版 webpack 因冷启动过慢弃用。",
                     "source_refs": ["e-3"],
                 },
+                {
+                    "op_type": "longterm_upsert",
+                    "note_type": "fact",
+                    "merge_into": "日常",
+                    "title": "桌面车库模型收藏",
+                    "section_key": "日常.他的收藏",
+                    "content": "六层亚克力 24 格全貌今天上午已经拍给我看完了。",
+                    "source_refs": ["e-4"],
+                },
             ],
         },
         clock=clock,
@@ -209,9 +226,10 @@ def test_proactive_apply_captures_state_and_daily_but_skips_now_and_work(tmp_pat
     ll_text = ll_file.read_text(encoding="utf-8")
     # 状态.念头 进 LifeLog
     assert "老胶片底片重新扫描" in ll_text
-    # 状态.现在 与 FACT-01-工作 绝不进 LifeLog
+    # 状态.现在、FACT-01-工作、以及 FACT-02-日常的事实更新（旧承诺已兑现）绝不进 LifeLog
     assert "复古收音机" not in ll_text
     assert "webpack" not in ll_text
+    assert "至今还没看完" not in ll_text
 
 
 def test_section_archive_exempts_daily_and_creative_facts(tmp_path: Path) -> None:

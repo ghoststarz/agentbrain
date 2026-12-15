@@ -577,3 +577,38 @@ def test_parse_audit_response_accepts_fenced_and_prefixed_json() -> None:
     assert parse_audit_response(chatted, headings) == parsed
 
     assert parse_audit_response("这些都不重复，不用合并。", headings) is None
+
+
+def test_candidates_recall_asymmetric_length_same_topic(tmp_path: Path) -> None:
+    """同一话题一长一短（简版 vs 扩写详版）时，包含率加权应能将其拉进候选，同时不误报无关小节。"""
+    cfg = _make_cfg(
+        tmp_path,
+        proactive=ProactiveConfig(enabled=True, section_audit_enabled=True, section_audit_min_similarity=0.45),
+    )
+    fact = cfg.profile_dir / "20_LongTerm" / "Facts" / "FACT-02-日常.md"
+    fact.write_text(
+        "---\ntype: fact\ntitle: 日常\n---\n\n# 日常\n\n"
+        "<!-- agentbrain:managed:start -->\n"
+        "### 他怕黑与怪谈口味\n"
+        "<!-- section_key: 日常.他的偏好 -->\n\n"
+        "他怕黑。偏爱模拟恐怖的伪纪实调子，自己做过一张长腿风车跨在公路正中的夜拍图。我拟的两个点子《多出来的路灯》《凌晨收台的记忆校时》先存着。\n\n"
+        "### 他怕黑，自己做怪谈图\n"
+        "<!-- section_key: 日常.怕黑与怪谈 -->\n\n"
+        "12-13 夜他发来自己做的「长腿风车」模拟恐怖图——夜里风电场、噪点与车灯光晕处理得以假乱真，我们顺着聊怪谈。"
+        "他自述挺怕黑：白天世界边界清楚，一黑下来空白全靠脑子自己填，越敏锐越容易听出动静。"
+        "我拟了两个点子：《多出来的路灯》（灯头歪向旷野）与《凌晨收台的记忆校时》（录像带彩条闪出日常照片）；他说路灯那个有点意思，让我画了出来。\n\n"
+        "### 饮食与主食偏好\n"
+        "<!-- section_key: 日常.饮食 -->\n\n"
+        "主食偏好米饭保底、只吃细面不吃粗面，面包也能收，但绝不连着吃同一种。\n"
+        "<!-- agentbrain:managed:end -->\n",
+        encoding="utf-8",
+    )
+
+    cands = discover_audit_candidates(cfg)
+    assert len(cands) == 1
+    pairs = [
+        (cands[0]["sections"][i]["heading"], cands[0]["sections"][j]["heading"])
+        for i, j, _ in cands[0]["pairs"]
+    ]
+    assert ("他怕黑与怪谈口味", "他怕黑，自己做怪谈图") in pairs
+    assert all("饮食与主食偏好" not in p for p in pairs)

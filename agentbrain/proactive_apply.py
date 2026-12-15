@@ -2408,7 +2408,7 @@ def validate_and_apply_batch(
                         skipped_dedupe += 1
                         op_records.append({"op_id": op_id, "op_type": op_type, "status": "skipped_no_change"})
                         continue
-                    # 日常轨迹暗渠（LifeLog）：STATE（不含「现在」）与日常/创意小节被覆盖时，
+                    # 日常轨迹暗渠（LifeLog）：仅监听 STATE.md 流动槽位（不含「现在」与 FACT 事实页），
                     # 只把真正被删改且日记里未提过的句子沉入 30_Diary/LifeLog/YYYY/MM.md
                     if existing is not None and scope != "project":
                         try:

@@ -1,6 +1,8 @@
-"""日常轨迹暗渠（LifeLog）：当 STATE.md 或日常/创意小节被覆盖替换时，
-只把「真正被删改 + 日记里没提过」的日常切片无损沉入 `30_Diary/LifeLog/YYYY/MM.md`，
+"""日常轨迹暗渠（LifeLog）：当 STATE.md 的四个流动槽位（空间 / 想添 / 念头 / 这几天）被覆盖替换时，
+只把「真正被删改 + 日记里没提过」的切片无损沉入 `30_Diary/LifeLog/YYYY/MM.md`，
 并同步进情景记忆表 `diary_entries`（ledger='lifelog'），工作时不打扰，闲聊与旧事回响可自然浮起。
+
+注：FACT-01/02/03 属于现行事实页，覆写意味着事实更新/精炼（例如旧承诺已兑现），不再自动切句倒进 LifeLog。
 """
 
 from __future__ import annotations
@@ -94,7 +96,7 @@ def is_daily_lifelog_target(
     section_key: str | None = None,
     title: str = "",
 ) -> bool:
-    """判定该次覆盖是否属于日常轨迹监听范围（排除工作页与瞬时态「状态.现在」）。"""
+    """判定该次覆盖是否属于日常轨迹监听范围：仅监听 STATE.md 四个流动槽位（排除瞬时态「状态.现在」与所有 FACT 页）。"""
     rel = str(rel_path or "").replace("\\", "/")
     sec = str(section_key or "").strip()
 
@@ -107,12 +109,6 @@ def is_daily_lifelog_target(
             return True
         return False
 
-    if rel.startswith("20_LongTerm/Facts/"):
-        stem = Path(rel).stem
-        if "日常" in stem or "创意" in stem:
-            return True
-        if sec.startswith(("日常.", "创意.")):
-            return True
     return False
 
 
