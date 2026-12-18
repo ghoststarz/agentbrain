@@ -566,6 +566,24 @@ def _find_section_root_target(config: AppConfig, note_type: str, section_key: An
     return _find_merge_target_path(config, page, sub_dir="20_LongTerm/Facts")
 
 
+def _resolve_merge_route(
+    config: AppConfig,
+    note_type: str,
+    merge_into: Any,
+    section_key: Any,
+) -> str | None:
+    """merge_into 与 section_key 首段都命中 fact 大类页但不一致时，以 section_key 首段为准。
+
+    实测复盘模型把「工具.win-fast-exec」配上 merge_into=创意，工具事实被塞进创意页；
+    section_key 首段是硬归属（工具→工作），冲突时以它为准。
+    """
+    merge_rel = _find_merge_target_path(config, str(merge_into)) if merge_into else None
+    root_rel = _find_section_root_target(config, note_type, section_key)
+    if root_rel is not None and merge_rel is not None and root_rel != merge_rel:
+        return root_rel
+    return merge_rel or root_rel
+
+
 def _find_exact_title_target_path(config: AppConfig, note_type: str, title: str) -> str | None:
     """按标题/stem 精确匹配同目录下的既有笔记（entity/moc/state 亦匹配目标标准文件名）。"""
     clean_title = str(title or "").strip()
@@ -1786,10 +1804,10 @@ def validate_and_apply_batch(
                 _already_applied = store.is_op_applied(_preview_oid)
 
                 existing_rel = _find_existing_fact_key_path(config, fact_key) if fact_key else None
-                if existing_rel is None and merge_into:
-                    existing_rel = _find_merge_target_path(config, merge_into)
                 if existing_rel is None:
-                    existing_rel = _find_section_root_target(config, note_type, op.get("section_key"))
+                    existing_rel = _resolve_merge_route(
+                        config, note_type, merge_into, op.get("section_key")
+                    )
                 if existing_rel is None:
                     existing_rel = _find_exact_title_target_path(config, note_type, title)
 
@@ -2201,10 +2219,10 @@ def validate_and_apply_batch(
                     if op.get("_needs_seq_alloc"):
                         # 写锁内重新解析（避免同批次前序 op 已新建同名/同键文件，并在锁内单调分配序号）
                         locked_rel = _find_existing_fact_key_path(config, fact_key) if fact_key else None
-                        if locked_rel is None and merge_into:
-                            locked_rel = _find_merge_target_path(config, merge_into)
                         if locked_rel is None:
-                            locked_rel = _find_section_root_target(config, note_type, op.get("section_key"))
+                            locked_rel = _resolve_merge_route(
+                                config, note_type, merge_into, op.get("section_key")
+                            )
                         if locked_rel is None:
                             locked_rel = _find_exact_title_target_path(config, note_type, title)
                         if locked_rel is not None:

@@ -362,12 +362,43 @@ def test_mcp_memory_write_existing_fact_page_merges_and_touches_section(tmp_path
     assert int(row["last_update_us"]) > 0
     assert int(row["last_ref_us"]) > 0
 
-    # 显式传入不存在的新编号 FACT-04-新大类：允许新建独立页
+    # 自造不存在的新编号 FACT-04-新大类：不再新开独立页，剥掉前缀并入大类页
+    res_fake_no = svc.write_note_mcp(
+        {
+            "type": "fact",
+            "title": "FACT-04-新大类",
+            "content": "自造编号正文。",
+        },
+        identity=IDENT,
+    )
+    assert res_fake_no["ok"] is True
+    assert res_fake_no.get("merged") is True
+    assert res_fake_no["path"] == "20_LongTerm/Facts/FACT-01-工作.md"
+    assert [p.name for p in facts_dir.glob("*.md")] == ["FACT-01-工作.md"]
+    assert "自造编号正文。" in work_page.read_text(encoding="utf-8")
+
+    # 带 fact_key 的写入也不再另开新页，仍并入大类页
+    res_fact_key = svc.write_note_mcp(
+        {
+            "type": "fact",
+            "title": "win-fast-exec 底座",
+            "fact_key": "tool.win-fast-exec",
+            "content": "带 fact_key 的正文。",
+        },
+        identity=IDENT,
+    )
+    assert res_fact_key["ok"] is True
+    assert res_fact_key.get("merged") is True
+    assert res_fact_key["path"] == "20_LongTerm/Facts/FACT-01-工作.md"
+    assert [p.name for p in facts_dir.glob("*.md")] == ["FACT-01-工作.md"]
+
+    # 只有显式 create_page=True 才允许新建独立 fact 页
     res_new = svc.write_note_mcp(
         {
             "type": "fact",
             "title": "FACT-04-新大类",
             "content": "独立新大类正文。",
+            "create_page": True,
         },
         identity=IDENT,
     )
@@ -375,3 +406,34 @@ def test_mcp_memory_write_existing_fact_page_merges_and_touches_section(tmp_path
     assert res_new.get("merged") is not True
     assert res_new["path"] == "20_LongTerm/Facts/FACT-04-新大类.md"
     assert (facts_dir / "FACT-04-新大类.md").exists()
+
+
+def test_mcp_fact_route_prefers_section_key_root_over_merge_into(tmp_path: Path) -> None:
+    """merge_into 与 section_key 首段冲突时，以 section_key 首段为准（工具→工作，不进创意页）。"""
+    cfg = _make_cfg(tmp_path)
+    facts_dir = cfg.profile_dir / "20_LongTerm" / "Facts"
+    work_page = facts_dir / "FACT-01-工作.md"
+    work_page.write_text(
+        "---\ntype: fact\ntitle: 工作\nproactive_owned: true\n---\n\n# 工作\n\n<!-- agentbrain:managed:start -->\n<!-- agentbrain:managed:end -->\n",
+        encoding="utf-8",
+    )
+    idea_page = facts_dir / "FACT-03-创意.md"
+    idea_page.write_text(
+        "---\ntype: fact\ntitle: 创意\nproactive_owned: true\n---\n\n# 创意\n\n<!-- agentbrain:managed:start -->\n<!-- agentbrain:managed:end -->\n",
+        encoding="utf-8",
+    )
+    svc = BrokerService(cfg)
+    res = svc.write_note_mcp(
+        {
+            "type": "fact",
+            "merge_into": "创意",
+            "section_key": "工具.win-fast-exec",
+            "title": "win-fast-exec 底座",
+            "content": "工具类正文不该落进创意页。",
+        },
+        identity=IDENT,
+    )
+    assert res["ok"] is True
+    assert res["path"] == "20_LongTerm/Facts/FACT-01-工作.md"
+    assert "工具类正文不该落进创意页。" in work_page.read_text(encoding="utf-8")
+    assert "工具类正文不该落进创意页。" not in idea_page.read_text(encoding="utf-8")

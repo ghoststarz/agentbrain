@@ -45,6 +45,7 @@ from agentbrain.media import (
 from agentbrain.parse import normalize_section_key, normalize_trigger_order, parse_note, split_frontmatter
 from agentbrain.proactive_apply import (
     BatchValidationError,
+    _find_existing_fact_key_path,
     _find_merge_target_path,
     _find_section_root_target,
 )
@@ -1632,13 +1633,20 @@ class BrokerService:
         *,
         identity: AuthIdentity,
     ) -> dict[str, Any]:
-        """MCP memory_write 统一入口：fact 优先就地并入已有大类页（含显式传入已有 FACT-NN 页名），否则规范化命名后写入。"""
+        """MCP memory_write 统一入口：fact 默认并入三本大类页。
+
+        与夜间复盘同口径：``fact_key`` 只用于命中已有页，不再让写入跳过归并另开新页；
+        自造的 ``FACT-NN-`` 编号（目标页不存在）也不再新建独立页，剥掉前缀后按常规大类页路由。
+        只有显式 ``create_page=true`` 才允许新建独立 fact 页。
+        """
         content = str(payload.get("content") or "")
         note_type = str(payload.get("type") or "fact").strip().lower()
         title = payload.get("title")
-        fact_key = payload.get("fact_key")
+        fact_key_raw = payload.get("fact_key")
+        fact_key = str(fact_key_raw).strip() if fact_key_raw is not None and str(fact_key_raw).strip() else None
         section_key = payload.get("section_key")
         merge_into = payload.get("merge_into")
+        create_page = bool(payload.get("create_page"))
 
         effective_title = str(title).strip() if title is not None and str(title).strip() else None
         if not effective_title:
@@ -1649,16 +1657,52 @@ class BrokerService:
             )
             effective_title = first_line[:60] or None
 
-        if note_type == "fact" and effective_title and not fact_key:
-            if re.match(r"^FACT-\d{2}-", effective_title):
-                # 若传入的是已有大类页文件名（如 FACT-01-工作），直接并入该页而非生成时间戳违规副本；
-                # 若为显式新编号（如 FACT-04-新大类）且文件不存在，则走下方 write_note 新建。
+        if note_type == "fact" and effective_title and not create_page:
+            clean_title = re.sub(r"^FACT-\d{2}-", "", effective_title).strip() or effective_title
+            rel: str | None = None
+            page_name_title = False
+
+            if fact_key:
+                fk_rel = _find_existing_fact_key_path(self.config, fact_key)
+                if fk_rel and fk_rel.startswith("20_LongTerm/Facts/"):
+                    fk_path = self.config.profile_dir / fk_rel
+                    try:
+                        fk_text = fk_path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        fk_text = ""
+                    if "<!-- agentbrain:managed:start -->" in fk_text:
+                        rel = fk_rel
+
+            if rel is None and re.match(r"^FACT-\d{2}-", effective_title):
+                # 显式 FACT-NN 标题只在目标页已存在时并入（如 FACT-01-工作）；
+                # 目标页不存在（自造编号）不再新开页，剥掉前缀走常规大类页路由。
                 safe_stem = _sanitize_filename(effective_title)
                 existing_fact = self.config.profile_dir / "20_LongTerm" / "Facts" / f"{safe_stem}.md"
                 if existing_fact.is_file():
                     rel = existing_fact.relative_to(self.config.profile_dir).as_posix()
-                    page_title = existing_fact.stem.split("-", 2)[-1]
-                    clean_sec_key = str(section_key or "").strip()
+                    page_name_title = True
+
+            if rel is None:
+                root_rel = _find_section_root_target(self.config, "fact", section_key)
+                merge_rel = (
+                    _find_merge_target_path(self.config, str(merge_into), sub_dir="20_LongTerm/Facts")
+                    if merge_into
+                    else None
+                )
+                if root_rel is not None and merge_rel is not None and root_rel != merge_rel:
+                    # section_key 首段是硬归属（工具→工作），与 merge_into 冲突时以它为准，避免工具事实落进创意页。
+                    rel = root_rel
+                else:
+                    rel = merge_rel or root_rel
+                if rel is None:
+                    rel = _find_merge_target_path(self.config, clean_title, sub_dir="20_LongTerm/Facts")
+                if rel is None:
+                    rel = _find_merge_target_path(self.config, "工作", sub_dir="20_LongTerm/Facts")
+
+            if rel is not None:
+                page_title = Path(rel).stem.split("-", 2)[-1]
+                clean_sec_key = str(section_key or "").strip()
+                if page_name_title:
                     first_line = (
                         content.splitlines()[0].lstrip("#").strip()[:60]
                         if content.strip()
@@ -1669,32 +1713,15 @@ class BrokerService:
                         if clean_sec_key
                         else (first_line or page_title)
                     )
-                    key = clean_sec_key or f"{page_title}.{sec_title}"
-                    return self.write_fact_section(
-                        rel_path=rel,
-                        section_title=sec_title,
-                        section_key=key,
-                        content=content,
-                    )
-            else:
-                rel = None
-                if merge_into:
-                    rel = _find_merge_target_path(self.config, str(merge_into))
-                if rel is None:
-                    rel = _find_section_root_target(self.config, "fact", section_key)
-                if rel is None:
-                    rel = _find_merge_target_path(self.config, effective_title)
-                if rel is None:
-                    rel = _find_merge_target_path(self.config, "工作")
-                if rel is not None:
-                    page_title = Path(rel).stem.split("-", 2)[-1]
-                    key = str(section_key or "").strip() or f"{page_title}.{effective_title}"
-                    return self.write_fact_section(
-                        rel_path=rel,
-                        section_title=effective_title,
-                        section_key=key,
-                        content=content,
-                    )
+                else:
+                    sec_title = clean_title
+                key = clean_sec_key or f"{page_title}.{sec_title}"
+                return self.write_fact_section(
+                    rel_path=rel,
+                    section_title=sec_title,
+                    section_key=key,
+                    content=content,
+                )
 
         normalized_title = (
             normalize_note_title(self.config.profile_dir, note_type, effective_title)

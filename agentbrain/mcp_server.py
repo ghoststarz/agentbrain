@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from agentbrain.acl import AuthError, AuthIdentity, authenticate_bearer
 from agentbrain.config import AppConfig
@@ -93,17 +94,43 @@ def create_mcp_server(config: AppConfig, client_id: str = "codex") -> MCPServer:
     def memory_read(note: str, block: str | None = None) -> str:
         return _to_json(service.read_note({"note": note, "block": block}, can_casual=identity.can_casual))
 
-    @mcp.tool(name="memory_write", description="Atomically write a memory note and reindex", annotations=_rw_append)
+    @mcp.tool(
+        name="memory_write",
+        description=(
+            "Atomically write a memory note and reindex. "
+            "type=fact 默认并入 FACT-01-工作 / FACT-02-日常 / FACT-03-创意 三本大类页的小节"
+            "（路由顺序：fact_key 命中已有页 → merge_into → section_key 首段 → 标题 → 工作页）；"
+            "稳定更新请传 section_key（同键覆盖）；不要自造 FACT-NN 编号，也不要指望传 fact_key 另开新页。"
+            "只有他明确要求新开独立 FACT 大类页时才传 create_page=true。"
+        ),
+        annotations=_rw_append,
+    )
     def memory_write(
-        content: str,
-        type: str = "fact",
-        links: list[str] | None = None,
-        tags: list[str] | None = None,
-        supersedes: str | None = None,
-        fact_key: str | None = None,
-        title: str | None = None,
-        section_key: str | None = None,
-        merge_into: str | None = None,
+        content: Annotated[str, Field(description="要写入的小节/笔记正文（Markdown）。")],
+        type: Annotated[str, Field(description="笔记类型，默认 fact；fact 并入三本大类页。")] = "fact",
+        links: Annotated[list[str] | None, Field(description="相关笔记标题列表（建双链）。")] = None,
+        tags: Annotated[list[str] | None, Field(description="标签列表。")] = None,
+        supersedes: Annotated[str | None, Field(description="被本条取代的旧笔记标题。")] = None,
+        fact_key: Annotated[
+            str | None,
+            Field(description="可选主题键；仅用于命中已带同 fact_key 的已有笔记（大类页默认无此字段，一般不用传）；稳定更新请用 section_key。"),
+        ] = None,
+        title: Annotated[
+            str | None,
+            Field(description="小节标题（fact 默认）；不要带 FACT-NN- 前缀，也不要把整段正文写成 # 标题。"),
+        ] = None,
+        section_key: Annotated[
+            str | None,
+            Field(description="小节键，如 工具.win-fast-exec；首段决定归属页（工作/工具/通道/桌面/自主行动/记忆系统/人格/环境/设备→工作，日常→日常，创意→创意），同键覆盖更新。"),
+        ] = None,
+        merge_into: Annotated[
+            str | None,
+            Field(description="显式并入的页标题（工作 / 日常 / 创意）；与 section_key 首段冲突时以 section_key 首段为准。"),
+        ] = None,
+        create_page: Annotated[
+            bool,
+            Field(description="仅当他明确要求新开独立 FACT 大类页时才设 true；默认 false（并入大类页）。"),
+        ] = False,
     ) -> str:
         return _to_json(
             service.write_note_mcp(
@@ -117,6 +144,7 @@ def create_mcp_server(config: AppConfig, client_id: str = "codex") -> MCPServer:
                     "title": title,
                     "section_key": section_key,
                     "merge_into": merge_into,
+                    "create_page": create_page,
                 },
                 identity=identity,
             )
