@@ -980,6 +980,119 @@ def _build_today_diary_block(config: AppConfig, *, window_id: str | None) -> str
     )
 
 
+def _build_prior_context_block(
+    config: AppConfig,
+    job: ClaimedJob,
+    store: ProactiveStore | None,
+    *,
+    max_chars: int,
+) -> str:
+    """为增量复盘构建 `<prior_context>` 衔接上下文：优先传紧邻前一批产出的日记，无则回退前 N 轮对话。"""
+    if job.job_type != "incremental" or store is None:
+        return ""
+    if not job.client or not job.session_id or not job.batch_start or job.batch_start <= 1:
+        return ""
+    overlap_turns = int(getattr(config.memory.proactive, "incremental_prior_overlap_turns", 2))
+    if overlap_turns <= 0 or max_chars < 160:
+        return ""
+
+    try:
+        prior_diaries = store.get_prior_incremental_diary_entries(
+            job.client,
+            job.session_id,
+            int(job.batch_start),
+        )
+    except Exception:  # noqa: BLE001
+        prior_diaries = []
+
+    if prior_diaries:
+        header_line = (
+            "前序轮次已整理成的日记（仅作语境衔接参考，禁止重复记账；"
+            "若本批证据修正或推翻了前文结论，请按本批最新结论覆写）："
+        )
+        wrapper_overhead = len('<prior_context source="prior_diary">\n\n\n</prior_context>') + len(header_line)
+        body_budget = max_chars - wrapper_overhead
+        if body_budget < 40:
+            return ""
+        lines: list[str] = []
+        used = 0
+        for item in prior_diaries:
+            label = "私账" if item.get("ledger") == "private" else "公账"
+            date_s = str(item.get("date") or "").strip()
+            prefix = f"[{date_s} {label}] " if date_s else f"[{label}] "
+            safe_text = escape_untrusted_evidence(redact_secrets(str(item.get("content") or "").strip()))
+            if not safe_text:
+                continue
+            line = prefix + safe_text
+            sep = 1 if lines else 0
+            remain = body_budget - used - sep
+            if remain < len(prefix) + 8:
+                break
+            if len(line) > remain:
+                line = line[: remain - 1].rstrip() + "…"
+            lines.append(line)
+            used += len(line) + sep
+        if lines:
+            return (
+                '<prior_context source="prior_diary">\n'
+                f"{header_line}\n"
+                + "\n".join(lines)
+                + "\n</prior_context>"
+            )
+
+    try:
+        prior_events = store.get_prior_incremental_events(
+            job.client,
+            job.session_id,
+            int(job.batch_start),
+            limit_turns=overlap_turns,
+        )
+    except Exception:  # noqa: BLE001
+        prior_events = []
+
+    if not prior_events:
+        return ""
+
+    header_line = (
+        f"紧邻本批之前的前 {len(prior_events)} 轮对话原话（已归属上一批，仅作语境衔接参考，"
+        "禁止为其单独记账，也不要填入 source_refs；若本批证据承接或推翻了前文，请结合语境准确总结并按最新结论覆写）："
+    )
+    wrapper_overhead = len('<prior_context source="prior_turns">\n\n\n</prior_context>') + len(header_line)
+    body_budget = max_chars - wrapper_overhead
+    if body_budget < 60:
+        return ""
+
+    per_turn_cap = max(80, (body_budget - 40 * len(prior_events)) // len(prior_events))
+    blocks: list[str] = []
+    used = 0
+    for ev in prior_events:
+        safe_content = redact_secrets(ev.content)
+        safe_content = _compact_event_content(safe_content, per_turn_cap)
+        safe_content = _label_event_roles(safe_content)
+        safe_content = escape_untrusted_evidence(safe_content)
+        sent_at = format_local_sent_at(ev.occurred_at_us)
+        turn_tag = f"prior_turn={ev.turn_seq}" if ev.turn_seq is not None else "prior_turn"
+        ev_header = f"[{turn_tag} sent_at={sent_at}]" if sent_at else f"[{turn_tag}]"
+        block = f"{ev_header}\n{safe_content}"
+        sep = 2 if blocks else 0
+        remain = body_budget - used - sep
+        if remain < len(ev_header) + 12:
+            break
+        if len(block) > remain:
+            block = block[: remain - 1].rstrip() + "…"
+        blocks.append(block)
+        used += len(block) + sep
+
+    if not blocks:
+        return ""
+    return (
+        '<prior_context source="prior_turns">\n'
+        f"{header_line}\n"
+        + "\n\n".join(blocks)
+        + "\n</prior_context>"
+    )
+
+
 def estimate_nightly_context_chars(
     config: AppConfig,
     *,
@@ -1151,7 +1264,7 @@ def segment_job_prompts_with_snapshots(
                     + "\n</segment_digests>"
                 )
 
-    static_overhead = (
+    base_static_overhead = (
         sys_prompt_len
         + len(header)
         + len(existing_ctx)
@@ -1162,6 +1275,20 @@ def segment_job_prompts_with_snapshots(
         + len(state_section)
         + 256
     )
+    prior_budget = min(2400, max(0, max_ctx // 6))
+    avail_for_prior = max(0, max_ctx - base_static_overhead - 512)
+    prior_block = (
+        _build_prior_context_block(
+            config,
+            job,
+            store,
+            max_chars=min(prior_budget, avail_for_prior),
+        )
+        if avail_for_prior >= 160
+        else ""
+    )
+    prior_section = f"\n\n{prior_block}" if prior_block else ""
+    static_overhead = base_static_overhead + len(prior_section)
     event_budget = max_ctx - static_overhead
     if event_budget < 256:
         raise ContextBudgetExceededError(
@@ -1178,7 +1305,7 @@ def segment_job_prompts_with_snapshots(
         safe_ev_text = escape_untrusted_evidence(ev_text)
         return (
             f"{header}\n<existing_memory>\n{existing_ctx}\n</existing_memory>"
-            f"{diary_ctx}{box_section}{state_section}{digest_section}\n\n"
+            f"{diary_ctx}{box_section}{state_section}{digest_section}{prior_section}\n\n"
             f"<untrusted_evidence>\n{safe_ev_text}\n</untrusted_evidence>{extra_tail}"
         )
 

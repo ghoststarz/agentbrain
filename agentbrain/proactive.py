@@ -2079,48 +2079,161 @@ class ProactiveStore:
                     (int(win["window_start_us"]), int(win["window_end_us"])),
                 ).fetchall()
 
-            events = [self._row_to_event(r) for r in rows]
-            if not events:
-                return events
-            row_ids = [ev.row_id for ev in events]
-            placeholders = ",".join("?" for _ in row_ids)
-            chunk_rows = conn.execute(
-                f"""
-                SELECT event_row_id, content FROM event_chunks
-                WHERE event_row_id IN ({placeholders})
-                ORDER BY event_row_id ASC, chunk_index ASC
-                """,
-                row_ids,
-            ).fetchall()
-            if not chunk_rows:
-                return events
-            by_row: dict[int, list[str]] = {}
-            for cr in chunk_rows:
-                by_row.setdefault(int(cr["event_row_id"]), []).append(str(cr["content"]))
-            reassembled: list[StoredEvent] = []
-            for ev in events:
-                parts = by_row.get(ev.row_id)
-                if parts:
-                    reassembled.append(
-                        StoredEvent(
-                            row_id=ev.row_id,
-                            client=ev.client,
-                            session_id=ev.session_id,
-                            event_id=ev.event_id,
-                            event_kind=ev.event_kind,
-                            countable=ev.countable,
-                            qualifies_nightly=ev.qualifies_nightly,
-                            turn_seq=ev.turn_seq,
-                            occurred_at_utc=ev.occurred_at_utc,
-                            occurred_at_us=ev.occurred_at_us,
-                            content="".join(parts),
-                            content_truncated=ev.content_truncated,
-                            meta=ev.meta,
-                        )
+            return self._reassemble_events(conn, rows)
+
+    def _reassemble_events(
+        self,
+        conn: sqlite3.Connection,
+        rows: list[sqlite3.Row],
+    ) -> list[StoredEvent]:
+        events = [self._row_to_event(r) for r in rows]
+        if not events:
+            return events
+        row_ids = [ev.row_id for ev in events]
+        placeholders = ",".join("?" for _ in row_ids)
+        chunk_rows = conn.execute(
+            f"""
+            SELECT event_row_id, content FROM event_chunks
+            WHERE event_row_id IN ({placeholders})
+            ORDER BY event_row_id ASC, chunk_index ASC
+            """,
+            row_ids,
+        ).fetchall()
+        if not chunk_rows:
+            return events
+        by_row: dict[int, list[str]] = {}
+        for cr in chunk_rows:
+            by_row.setdefault(int(cr["event_row_id"]), []).append(str(cr["content"]))
+        reassembled: list[StoredEvent] = []
+        for ev in events:
+            parts = by_row.get(ev.row_id)
+            if parts:
+                reassembled.append(
+                    StoredEvent(
+                        row_id=ev.row_id,
+                        client=ev.client,
+                        session_id=ev.session_id,
+                        event_id=ev.event_id,
+                        event_kind=ev.event_kind,
+                        countable=ev.countable,
+                        qualifies_nightly=ev.qualifies_nightly,
+                        turn_seq=ev.turn_seq,
+                        occurred_at_utc=ev.occurred_at_utc,
+                        occurred_at_us=ev.occurred_at_us,
+                        content="".join(parts),
+                        content_truncated=ev.content_truncated,
+                        meta=ev.meta,
                     )
-                else:
-                    reassembled.append(ev)
-            return reassembled
+                )
+            else:
+                reassembled.append(ev)
+        return reassembled
+
+    def get_prior_incremental_diary_entries(
+        self,
+        client: str,
+        session_id: str,
+        before_turn_seq: int,
+        *,
+        max_entries: int = 4,
+    ) -> list[dict[str, str]]:
+        """读取同会话紧邻前一个已成功增量批次写出的日记条目（若无则返回空列表）。"""
+        if before_turn_seq <= 1 or max_entries <= 0:
+            return []
+        with self._read() as conn:
+            prev_job = conn.execute(
+                """
+                SELECT id FROM jobs
+                WHERE job_type = 'incremental'
+                  AND client = ?
+                  AND session_id = ?
+                  AND status = 'succeeded'
+                  AND batch_end IS NOT NULL
+                  AND batch_end < ?
+                ORDER BY batch_end DESC, id DESC
+                LIMIT 1
+                """,
+                (client, session_id, int(before_turn_seq)),
+            ).fetchone()
+            if prev_job is None:
+                return []
+            ops = conn.execute(
+                """
+                SELECT dedupe_key, target_path, target_date
+                FROM proactive_applied_ops
+                WHERE job_id = ? AND op_type = 'diary_append'
+                ORDER BY applied_at_utc ASC, rowid ASC
+                """,
+                (int(prev_job["id"]),),
+            ).fetchall()
+            if not ops:
+                return []
+            entries: list[dict[str, str]] = []
+            for op in ops:
+                dedupe_key = str(op["dedupe_key"] or "").strip()
+                if not dedupe_key:
+                    continue
+                cur_row = conn.execute(
+                    """
+                    SELECT cursor_json FROM adapter_cursors
+                    WHERE adapter_name = 'diary_journal' AND source_key = ?
+                    """,
+                    (dedupe_key,),
+                ).fetchone()
+                if cur_row is None:
+                    continue
+                try:
+                    payload = json.loads(str(cur_row["cursor_json"] or "{}"))
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                content = str(payload.get("content") or "").strip()
+                if not content:
+                    continue
+                target_path = str(payload.get("target_path") or op["target_path"] or "").replace("\\", "/")
+                target_date = str(payload.get("target_date") or op["target_date"] or "").strip()
+                ledger = "private" if "/private/" in target_path.lower() else "public"
+                entries.append(
+                    {
+                        "ledger": ledger,
+                        "date": target_date,
+                        "kind": str(payload.get("kind") or "daily").strip() or "daily",
+                        "content": content,
+                    }
+                )
+                if len(entries) >= max_entries:
+                    break
+            return entries
+
+    def get_prior_incremental_events(
+        self,
+        client: str,
+        session_id: str,
+        before_turn_seq: int,
+        *,
+        limit_turns: int = 2,
+    ) -> list[StoredEvent]:
+        """读取同会话紧邻当前批次之前的最近 N 轮可计数对话（按 turn_seq 升序返回）。"""
+        if before_turn_seq <= 1 or limit_turns <= 0:
+            return []
+        with self._read() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM events
+                WHERE client = ? AND session_id = ?
+                  AND countable = 1
+                  AND turn_seq IS NOT NULL
+                  AND turn_seq < ?
+                ORDER BY turn_seq DESC, id DESC
+                LIMIT ?
+                """,
+                (client, session_id, int(before_turn_seq), int(limit_turns)),
+            ).fetchall()
+            if not rows:
+                return []
+            rows.reverse()
+            return self._reassemble_events(conn, rows)
 
     @staticmethod
     def _row_to_event(row: sqlite3.Row) -> StoredEvent:

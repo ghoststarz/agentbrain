@@ -153,6 +153,7 @@ class ProactiveConfig:
     enabled: bool = False
     event_capture: bool = False
     incremental_batch_size: int = 5
+    incremental_prior_overlap_turns: int = 2
     nightly_hour: int = 23
     nightly_minute: int = 0
     lease_seconds: int = 300
@@ -507,6 +508,7 @@ def load_memory_config(
         enabled=enabled,
         event_capture=event_capture,
         incremental_batch_size=max(1, int(proactive_raw.get("incremental_batch_size", 5))),
+        incremental_prior_overlap_turns=max(0, int(proactive_raw.get("incremental_prior_overlap_turns", 2))),
         nightly_hour=nightly_hour,
         nightly_minute=nightly_minute,
         lease_seconds=max(1, int(proactive_raw.get("lease_seconds", 300))),
