@@ -222,14 +222,17 @@ def _read_diary_turn_capture(memory_yaml_path: Path) -> bool:
 
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _INJECTED_BLOCK_RE = re.compile(
-    r"(?:\[SHARED_BRAIN[^\]]*\][\s\S]*?(?=\n\n|\Z)|"
+    r"(?:<memory-context>[\s\S]*?(?:</memory-context>|\Z)|"
+    r"\[System note:[^\n]*\n?|"
+    r"\[SHARED_BRAIN[^\]]*\][\s\S]*?(?=\n\n|\Z)|"
     r"\[MEMORY_DELTA\][^\n]*\n?|"
     r"\[MEMORY_PREFETCH\][\s\S]*?(?=\n\n|\Z)|"
     r"\[MEMORY_INDEX\][\s\S]*?(?=\n\n|\Z)|"
     r"\[RECALLED_MOMENTS\][\s\S]*?(?=\n\n|\Z)|"
     r"\[PREVIOUS_REVIEW_RESULT\][^\n]*\n?|"
     r"\[SYNC_NOTICE\][^\n]*\n?|"
-    r"\[DIARY\][^\n]*\n?)"
+    r"\[DIARY\][^\n]*\n?)",
+    re.IGNORECASE,
 )
 
 _SYSTEM_NOTICE_PREFIXES = (

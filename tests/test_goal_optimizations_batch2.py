@@ -185,11 +185,11 @@ def test_impulse_multi_thought_split_and_age_bucket_sampling(tmp_path: Path) -> 
         "第一个念头是整理老照片的光影。第二个念头是把那本旧书看完。第三个念头是去海边吹风。\n",
         encoding="utf-8",
     )
-    # 写入远旧(35天前)、中旧(15天前)、近旧(5天前)三条私账
+    # 记忆回响窗口为 3~14 天：写入窗口外(35天前)、中旧(12天前)、近旧(5天前)三条私账
     now_utc = dt.datetime(2026, 12, 12, 6, 0, tzinfo=dt.timezone.utc)
     for days_ago, text in (
         (35, "三十五天前在书店翻到一本绝版画册，封面是靛蓝色的。"),
-        (15, "十五天前雨夜听老爵士唱片，觉得时间慢了下来。"),
+        (12, "十二天前雨夜听老爵士唱片，觉得时间慢了下来。"),
         (5, "五天前把窗台上的白花盆转了个方向晒太阳。"),
     ):
         d = (now_utc.date() - dt.timedelta(days=days_ago)).isoformat()
@@ -212,9 +212,10 @@ def test_impulse_multi_thought_split_and_age_bucket_sampling(tmp_path: Path) -> 
     echoes = [p for p in snap["pending"] if p["topic_type"] == "memory_echo"]
     assert len(echoes) == 2
     echo_text = " ".join(e["summary"] for e in echoes)
-    # 分桶抽样优先跨远旧(35天)和中旧(15天)，不会只捞 5 天前
-    assert "三十五天前" in echo_text
-    assert "十五天前" in echo_text
+    # 只捞 3~14 天内：35 天前被挡在窗口外，12 天前与 5 天前跨桶都进
+    assert "三十五天前" not in echo_text
+    assert "十二天前" in echo_text
+    assert "五天前" in echo_text
 
 
 def test_render_boot_state_heading_has_updated_date(tmp_path: Path) -> None:

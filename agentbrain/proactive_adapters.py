@@ -55,13 +55,30 @@ class HermesStateDbScanReport:
 
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _INJECTED_BLOCK_RE = re.compile(
-    r"(?:\[SHARED_BRAIN[^\]]*\][\s\S]*?(?=\n\n|\Z)|"
+    r"(?:<memory-context>[\s\S]*?(?:</memory-context>|\Z)|"
+    r"\[System note:[^\n]*\n?|"
+    r"\[SHARED_BRAIN[^\]]*\][\s\S]*?(?=\n\n|\Z)|"
     r"\[MEMORY_DELTA\][^\n]*\n?|"
     r"\[MEMORY_PREFETCH\][\s\S]*?(?=\n\n|\Z)|"
     r"\[MEMORY_INDEX\][\s\S]*?(?=\n\n|\Z)|"
     r"\[PREVIOUS_REVIEW_RESULT\][^\n]*\n?|"
-    r"\[DIARY\][^\n]*\n?)"
+    r"\[DIARY\][^\n]*\n?)",
+    re.IGNORECASE,
 )
+
+_AUTONOMOUS_TRIGGER_PREFIX = "[内部触发"
+_AUTONOMOUS_SILENCE_TOKENS = frozenset({"noreply", "silent", "空", "（空）", "(空)"})
+
+
+def _is_autonomous_opener_turn(user_text: str, assistant_text: str) -> bool:
+    """判断是否为有效发出的自主开口轮次（非 NO_REPLY 沉默）。"""
+    if not str(user_text or "").lstrip().startswith(_AUTONOMOUS_TRIGGER_PREFIX):
+        return False
+    reply = str(assistant_text or "").strip()
+    if not reply:
+        return False
+    norm = re.sub(r"[^a-z\u4e00-\u9fff]+", "", reply.lower())
+    return bool(norm) and norm not in _AUTONOMOUS_SILENCE_TOKENS
 
 _EXCLUDED_HERMES_SOURCES = frozenset({"cron", "subagent", "oneshot", "system", "heartbeat", "review"})
 _EXCLUDED_HERMES_SESSION_PREFIXES = ("proactive-review", "system", "heartbeat", "cron", "__internal")
@@ -815,9 +832,10 @@ def scan_hermes_statedb(
                 if eff_ts > 0
                 else None
             )
+            is_auto_opener = _is_autonomous_opener_turn(user_text, clean_text)
             if turn_kind == "system_notice":
                 event_kind = EVENT_KIND_REFERENCE_ONLY
-                qualifies_nightly = False
+                qualifies_nightly = is_auto_opener
             else:
                 event_kind = EVENT_KIND_REFERENCE_ONLY if src == "cli" else EVENT_KIND_HUMAN_TURN
                 qualifies_nightly = True
@@ -835,6 +853,7 @@ def scan_hermes_statedb(
                     "msg_id": row_id,
                     "message_uid": uid,
                     "turn_kind": turn_kind,
+                    **({"autonomous_opener": True} if is_auto_opener else {}),
                 },
                 qualifies_nightly=qualifies_nightly,
                 route="state_db",

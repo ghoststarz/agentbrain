@@ -359,7 +359,7 @@ _STATE_SLOT_TITLES = {
     "状态.想添": "想添的东西",
     "状态.念头": "攒着的念头",
 }
-_STATE_SLOT_MAX_CHARS = 320
+_STATE_SLOT_MAX_CHARS = 600
 
 
 def _build_state_slots_block(config: AppConfig) -> str:
@@ -402,7 +402,10 @@ def _build_state_slots_block(config: AppConfig) -> str:
         body = "\n".join(ln for ln in body.splitlines() if not ln.strip().startswith("> 已废止"))
         body = body.strip()
         if len(body) > _STATE_SLOT_MAX_CHARS:
-            body = body[:_STATE_SLOT_MAX_CHARS].rstrip() + "…"
+            if key == "状态.这几天":
+                body = "…" + body[-(_STATE_SLOT_MAX_CHARS - 1) :].lstrip()
+            else:
+                body = body[:_STATE_SLOT_MAX_CHARS].rstrip() + "…"
         parts.append(f"【{label}】{body}")
     if not parts:
         return ""
@@ -748,6 +751,29 @@ def _project_relevance_score(md_name: str, text: str, query_lower: str) -> int:
     return score
 
 
+_QUERY_IMG_NOISE_RE = re.compile(
+    r"(?:\[\d+\s+images?\]|\[screenshot\]|What do you see in this image\?|"
+    r"\[Image attached at:[^\]]*\]|<memory-context>[\s\S]*?(?:</memory-context>|(?=\nAssistant:)|\Z)|"
+    r"\[System note:[^\n]*)",
+    re.IGNORECASE,
+)
+
+
+def _extract_query_snippet(content: str, max_chars: int = 160) -> str:
+    """为检索和相关小节打分提取干净对话文本：剥离图片路径包装，兼顾 User 与 Assistant。"""
+    cleaned = _QUERY_IMG_NOISE_RE.sub(" ", str(content or ""))
+    marker = "\nAssistant:"
+    idx = cleaned.find(marker)
+    if idx >= 0:
+        u_part = " ".join(re.sub(r"^\s*User:\s*", "", cleaned[:idx]).split())
+        a_part = " ".join(cleaned[idx + len(marker) :].split())
+        half = max(40, max_chars // 2)
+        if u_part and a_part:
+            return f"{u_part[:half]} {a_part[:half]}".strip()[:max_chars]
+        return (u_part or a_part)[:max_chars]
+    return " ".join(cleaned.split())[:max_chars]
+
+
 def _collect_existing_context(
     config: AppConfig,
     events: list[StoredEvent],
@@ -761,22 +787,26 @@ def _collect_existing_context(
     seen_paths: set[str] = set()
     used = 0
 
-    # 分桶预算（6000 字时：HOT <= 900、Projects <= 2400、关键词检索保底 >= 2400）
-    hot_budget = min(900, max(200, budget_chars // 6))
-    proj_budget = min(2400, max(0, int(budget_chars * 0.4)))
-    query_terms = " ".join(ev.content[:120] for ev in events[:5]).strip()
-    section_query = " ".join(ev.content[:120] for ev in events).strip()[:2000]
+    # 分桶预算（10000 字时：HOT <= 1600、Projects <= 3200、关键词检索保底 >= 5200）
+    hot_budget = min(1600, max(300, budget_chars // 5))
+    proj_budget = min(3200, max(0, int(budget_chars * 0.35)))
+    query_terms = " ".join(_extract_query_snippet(ev.content, 160) for ev in events[:5]).strip()
+    section_query = " ".join(_extract_query_snippet(ev.content, 160) for ev in events).strip()[:2400]
     query_lower = section_query.lower()
 
-    # 0. 若 HOT.md 存在，纳入快照哈希与干净正文预览（剥离 frontmatter，受 hot_budget 约束）
+    # 0. 若 HOT.md 存在，纳入快照哈希与干净正文预览（保留尾部最新日期，防最新进展被切掉）
     hot_path = config.profile_dir / "10_Working" / "HOT.md"
     if hot_path.exists() and not hot_path.is_symlink():
         hot_text = hot_path.read_text(encoding="utf-8", errors="replace")
         hot_h = sha256_text(hot_text)
         snapshot_hashes["10_Working/HOT.md"] = hot_h
         hot_prefix = f"[10_Working/HOT.md sha256={hot_h}]\n"
-        hot_body_limit = max(0, min(600, hot_budget - len(hot_prefix) - 2))
-        hot_preview = redact_secrets(_extract_clean_note_preview(hot_text, hot_body_limit))
+        hot_body_limit = max(0, min(1500, hot_budget - len(hot_prefix) - 2))
+        hot_clean = redact_secrets(_MANAGED_COMMENT_RE.sub("", _FRONTMATTER_BLOCK_RE.sub("", hot_text)).strip())
+        if len(hot_clean) > hot_body_limit and hot_body_limit > 10:
+            hot_preview = "…" + hot_clean[-(hot_body_limit - 1) :].lstrip()
+        else:
+            hot_preview = hot_clean
         hot_entry = f"{hot_prefix}{hot_preview}"
         if hot_body_limit > 0 and len(hot_entry) + 2 <= hot_budget and used + len(hot_entry) + 2 <= budget_chars:
             snippets.append(hot_entry)
@@ -834,7 +864,7 @@ def _collect_existing_context(
                 if remain_for_note < 160:
                     break
                 # 多小节 Fact 页（FACT-01/02/03）给更大预算以容纳全量 section_keys + 最相关小节正文
-                base_limit = 1200 if rel.startswith("20_LongTerm/Facts/") else 600
+                base_limit = 2200 if rel.startswith("20_LongTerm/Facts/") else 800
                 note_limit = min(base_limit, remain_for_note)
                 preview = redact_secrets(
                     _extract_clean_note_preview(text, note_limit, query_text=section_query)
@@ -891,6 +921,52 @@ def _compact_event_content(text: str, max_chars: int) -> str:
 
 _USER_LINE_PREFIX_RE = re.compile(r"(?m)^User:\s*")
 _ASSISTANT_LINE_PREFIX_RE = re.compile(r"(?m)^Assistant:\s*")
+_AUTO_TRIGGER_CONTENT_RE = re.compile(r"^\s*(?:User:\s*)?\[内部触发")
+_AUTO_SILENCE_NORM_RE = re.compile(r"[^a-z\u4e00-\u9fff]+")
+_AUTO_SILENCE_TOKENS = frozenset({"noreply", "silent", "空"})
+
+
+def _is_autonomous_trigger_event(ev: StoredEvent) -> bool:
+    """判断事件是否为自主开口内部触发（[内部触发 ...）。"""
+    if isinstance(ev.meta, dict) and ev.meta.get("autonomous_opener") is True:
+        return True
+    return bool(_AUTO_TRIGGER_CONTENT_RE.match(str(ev.content or "")))
+
+
+def _extract_autonomous_opener_reply(text: str) -> str:
+    """从自主开口触发事件中提纯 Lily 实际发出的回复；沉默（NO_REPLY/空）返回空串。"""
+    raw = str(text or "")
+    idx = raw.rfind("\nAssistant:")
+    if idx < 0:
+        if raw.lstrip().startswith("Assistant:"):
+            reply = raw.lstrip()[len("Assistant:") :].strip()
+        else:
+            return ""
+    else:
+        reply = raw[idx + len("\nAssistant:") :].strip()
+    if not reply:
+        return ""
+    norm = _AUTO_SILENCE_NORM_RE.sub("", reply.lower())
+    if not norm or norm in _AUTO_SILENCE_TOKENS:
+        return ""
+    return reply
+
+
+def _order_events_for_review(events: list[StoredEvent]) -> list[StoredEvent]:
+    """按时间线组织复盘事件：可计数对话 + 有效自主开口按真实时间穿插，其余系统通知仅留最近 2 条。"""
+    timeline_events: list[StoredEvent] = []
+    other_uncountable: list[StoredEvent] = []
+    for ev in events:
+        if ev.countable:
+            timeline_events.append(ev)
+        elif _is_autonomous_trigger_event(ev):
+            if _extract_autonomous_opener_reply(ev.content):
+                timeline_events.append(ev)
+        else:
+            other_uncountable.append(ev)
+    timeline_events.sort(key=lambda e: (e.occurred_at_us, e.row_id))
+    other_uncountable.sort(key=lambda e: (e.occurred_at_us, e.row_id))
+    return timeline_events + other_uncountable[-2:]
 
 
 def _label_event_roles(text: str) -> str:
@@ -908,14 +984,23 @@ def _format_event_block(
     notice_only: bool = False,
     max_content_chars: int | None = None,
 ) -> str:
-    safe_content = redact_secrets(ev.content)
-    if notice_only:
-        safe_content = safe_content[:400]
-    if max_content_chars is not None and max_content_chars > 0:
-        safe_content = _compact_event_content(safe_content, max_content_chars)
-    if not notice_only:
-        safe_content = _label_event_roles(safe_content)
-    safe_content = escape_untrusted_evidence(safe_content)
+    is_auto = _is_autonomous_trigger_event(ev)
+    if is_auto:
+        reply = _extract_autonomous_opener_reply(redact_secrets(ev.content))
+        if not reply:
+            return ""
+        if max_content_chars is not None and max_content_chars > 0 and len(reply) > max_content_chars:
+            reply = reply[: max(1, max_content_chars - 1)].rstrip() + "…"
+        safe_content = escape_untrusted_evidence(f"[我/Lily 主动开口]: {reply}")
+    else:
+        safe_content = _QUERY_IMG_NOISE_RE.sub("", redact_secrets(ev.content)).strip() if "<memory-context>" in ev.content.lower() else redact_secrets(ev.content)
+        if notice_only:
+            safe_content = safe_content[:400]
+        if max_content_chars is not None and max_content_chars > 0:
+            safe_content = _compact_event_content(safe_content, max_content_chars)
+        if not notice_only:
+            safe_content = _label_event_roles(safe_content)
+        safe_content = escape_untrusted_evidence(safe_content)
     meta_part = ""
     if ev.meta:
         safe_meta = {k: v for k, v in ev.meta.items() if k not in ("raw", "thinking")}
@@ -931,12 +1016,14 @@ def _format_event_block(
     header_parts = [f"event_id={ref_str}"]
     if sent_at:
         header_parts.append(f"sent_at={sent_at}")
-    if ev.event_kind and ev.event_kind != "human_turn":
+    if is_auto:
+        header_parts.append("kind=autonomous_opener")
+    elif ev.event_kind and ev.event_kind != "human_turn":
         header_parts.append(f"kind={ev.event_kind}")
     if meta_part:
         header_parts.append(meta_part.strip())
     header = "[" + " ".join(header_parts) + "]"
-    if notice_only:
+    if notice_only and not is_auto:
         return f"{header}\n[系统通知，仅参考]\n{safe_content}"
     return f"{header}\n{safe_content}"
 
@@ -971,7 +1058,7 @@ def _build_today_diary_block(config: AppConfig, *, window_id: str | None) -> str
         return ""
     safe = redact_secrets(raw)
     if len(safe) > max_chars:
-        safe = safe[:max_chars]
+        safe = safe[-max_chars:]
     return (
         "<today_diary>\n"
         "今天已经写下的日记条目（不要重复叙述这些内容）：\n"
@@ -980,14 +1067,28 @@ def _build_today_diary_block(config: AppConfig, *, window_id: str | None) -> str
     )
 
 
+def _first_user_turn_is_short(events: list[StoredEvent], threshold: int = 12) -> bool:
+    """判断本批首条真人发言是否极短（如 QQ 接话“那我就不这么喊你了”），需补充前轮原话防断句。"""
+    for ev in events:
+        if not ev.countable:
+            continue
+        raw = str(ev.content or "")
+        u_part = raw.split("\nAssistant:", 1)[0]
+        u_clean = re.sub(r"^\s*User:\s*", "", u_part).strip()
+        return 0 < len(u_clean) < threshold
+    return False
+
+
 def _build_prior_context_block(
     config: AppConfig,
     job: ClaimedJob,
     store: ProactiveStore | None,
     *,
     max_chars: int,
+    current_events: list[StoredEvent] | None = None,
 ) -> str:
-    """为增量复盘构建 `<prior_context>` 衔接上下文：优先传紧邻前一批产出的日记，无则回退前 N 轮对话。"""
+    """为增量复盘构建 `<prior_context>` 衔接上下文：优先传紧邻前一批产出的日记，无则回退前 N 轮对话；
+    若本批首轮发言极短（典型 QQ 接话），优先附紧邻前轮原话以保主语与因果清晰。"""
     if job.job_type != "incremental" or store is None:
         return ""
     if not job.client or not job.session_id or not job.batch_start or job.batch_start <= 1:
@@ -996,6 +1097,7 @@ def _build_prior_context_block(
     if overlap_turns <= 0 or max_chars < 160:
         return ""
 
+    need_raw_turns = bool(current_events and _first_user_turn_is_short(current_events))
     try:
         prior_diaries = store.get_prior_incremental_diary_entries(
             job.client,
@@ -1032,6 +1134,22 @@ def _build_prior_context_block(
                 line = line[: remain - 1].rstrip() + "…"
             lines.append(line)
             used += len(line) + sep
+        if need_raw_turns and body_budget - used > 80:
+            try:
+                tail_events = store.get_prior_incremental_events(
+                    job.client,
+                    job.session_id,
+                    int(job.batch_start),
+                    limit_turns=1,
+                )
+            except Exception:  # noqa: BLE001
+                tail_events = []
+            if tail_events:
+                ev = tail_events[-1]
+                tail_cap = max(60, body_budget - used - 24)
+                sc = _label_event_roles(_compact_event_content(redact_secrets(ev.content), tail_cap))
+                sc = escape_untrusted_evidence(sc)
+                lines.append(f"[紧邻上一轮原话]\n{sc}")
         if lines:
             return (
                 '<prior_context source="prior_diary">\n'
@@ -1100,18 +1218,10 @@ def estimate_nightly_context_chars(
     events: list[StoredEvent],
 ) -> int:
     """估算单任务夜间复盘总上下文长度（system + 证据 + existing_memory + recent_diary + today_diary）。"""
-    countable_events = sorted(
-        (ev for ev in events if ev.countable),
-        key=lambda e: (e.occurred_at_us, e.row_id),
-    )
-    uncountable_events = sorted(
-        (ev for ev in events if not ev.countable),
-        key=lambda e: (e.occurred_at_us, e.row_id),
-    )[-2:]
-    ordered_events = countable_events + uncountable_events
+    ordered_events = _order_events_for_review(events)
 
     max_ctx = config.memory.proactive.model_max_context_chars
-    context_budget = min(max_ctx // 3, 6000)
+    context_budget = min(max_ctx // 3, 10000)
     existing_ctx, _ = _collect_existing_context(config, ordered_events, context_budget)
     recent_diary_block = _build_recent_diary_block(config, window_id=window_id)
     today_diary_block = _build_today_diary_block(config, window_id=window_id)
@@ -1193,16 +1303,8 @@ def segment_job_prompts_with_snapshots(
     *,
     store: ProactiveStore | None = None,
 ) -> tuple[list[tuple[list[StoredEvent], str]], dict[str, str]]:
-    """按上下文预算确定性分段并返回服务端读取快照哈希；可计数事件优先，不可计数仅保留最近 2 条且截断到 400 字。"""
-    countable_events = sorted(
-        (ev for ev in events if ev.countable),
-        key=lambda e: (e.occurred_at_us, e.row_id),
-    )
-    uncountable_events = sorted(
-        (ev for ev in events if not ev.countable),
-        key=lambda e: (e.occurred_at_us, e.row_id),
-    )[-2:]
-    ordered_events = countable_events + uncountable_events
+    """按上下文预算确定性分段并返回服务端读取快照哈希；可计数对话与有效自主开口按真实时间线穿插。"""
+    ordered_events = _order_events_for_review(events)
 
     max_ctx = config.memory.proactive.model_max_context_chars
     hot_stale_line = ""
@@ -1221,7 +1323,7 @@ def segment_job_prompts_with_snapshots(
         f"{format_local_now()}\n"
         f"{hot_stale_line}"
     )
-    context_budget = min(max_ctx // 3, 6000)
+    context_budget = min(max_ctx // 3, 10000)
     existing_ctx, snapshot_hashes = _collect_existing_context(config, ordered_events, context_budget)
     recent_diary_block = ""
     today_diary_block = ""
@@ -1283,6 +1385,7 @@ def segment_job_prompts_with_snapshots(
             job,
             store,
             max_chars=min(prior_budget, avail_for_prior),
+            current_events=ordered_events,
         )
         if avail_for_prior >= 160
         else ""
@@ -1344,6 +1447,8 @@ def segment_job_prompts_with_snapshots(
             notice_only=not ev.countable,
             max_content_chars=240 if use_compact_diary_events else None,
         )
+        if not raw_block:
+            continue
         parts = _split_oversized_block(ev.event_id, raw_block, event_budget)
         for part in parts:
             add_len = len(part) + (2 if cur_blocks else 0)

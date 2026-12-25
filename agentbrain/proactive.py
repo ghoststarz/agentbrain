@@ -390,6 +390,17 @@ def _chunk_text(text: str, chunk_size: int, max_chunks: int) -> list[str]:
     return [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
 
 
+_HASH_IMG_TAG_RE = re.compile(r"(?:\[\d+\s+images?\]|\[screenshot\])", re.IGNORECASE)
+_HASH_MEM_CTX_RE = re.compile(r"<memory-context>[\s\S]*?(?:</memory-context>|(?=\nAssistant:)|\Z)", re.IGNORECASE)
+
+
+def _normalize_content_for_hash(text: str) -> str:
+    """跨路由去重用的内容归一化：剥离 provider/state_db 在图片与记忆块上的格式差异。"""
+    cleaned = _HASH_MEM_CTX_RE.sub("", text or "")
+    cleaned = _HASH_IMG_TAG_RE.sub("", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
 def _bound_meta(meta: dict[str, Any] | None, max_chars: int = 4096) -> str:
     if not meta:
         return "{}"
@@ -561,7 +572,7 @@ class ProactiveStore:
             self.config.max_payload_chunks,
         )
         primary_content = chunks[0]
-        content_hash = hashlib.sha256(sanitized_content.strip().encode("utf-8")).hexdigest()
+        content_hash = hashlib.sha256(_normalize_content_for_hash(sanitized_content).encode("utf-8")).hexdigest()
         eff_route = (route or (str(meta.get("route") or "") if isinstance(meta, dict) else "") or "").strip() or None
         meta_json = _bound_meta(meta)
         is_countable = 1 if event_kind == EVENT_KIND_HUMAN_TURN else 0

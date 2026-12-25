@@ -32,6 +32,7 @@ from agentbrain.segment import segment_for_index
 _LOGGER = logging.getLogger(__name__)
 
 VALID_TOPIC_TYPES = frozenset({
+    "open_thread",
     "cross_channel",
     "memory_echo",
     "ongoing_thread",
@@ -152,6 +153,7 @@ VALID_OPENER_MODES = frozenset(OPENER_MODES.keys())
 VALID_ENERGY_LEVELS = frozenset({"light", "medium", "deep"})
 
 _DEFAULT_MODE_BY_TOPIC: dict[str, str] = {
+    "open_thread": "callback_riff",
     "cross_channel": "callback_riff",
     "memory_echo": "callback_riff",
     "ongoing_thread": "life_spark",
@@ -161,6 +163,17 @@ _DEFAULT_MODE_BY_TOPIC: dict[str, str] = {
     "freeform": "weird_thought",
     "world_watch": "shared_wonder",
 }
+
+_OPEN_THREAD_CUE_RE = re.compile(
+    r"今晚|下午|待会|一会儿|一会|忙完|接着弄|接着磨|试试|再看|还没|改天|抽空|眼底|等结果|反馈|后来|怎么样|跑通",
+    re.IGNORECASE,
+)
+_IMG_WRAP_RE = re.compile(
+    r"(?:\[\d+\s+images?\]|\[screenshot\]|What do you see in this image\?|"
+    r"\[Image attached at:[^\]]*\]|<memory-context>[\s\S]*?(?:</memory-context>|\Z)|"
+    r"\[System note:[^\n]*)",
+    re.IGNORECASE,
+)
 
 _CARE_CUE_RE = re.compile(
     r"疼|痛|酸|累|疲惫|熬夜|失眠|没睡|困|感冒|发烧|咳嗽|头晕|胃|腿|肩|腰|赶稿|ddl|汇报|面试|答辩|降温|变冷|下雨|没吃|饿了",
@@ -1486,6 +1499,7 @@ def _curate_ongoing_threads(
         title = str(thread["title"])
         summary = str(thread["summary"])
         bg = _search_related_background(config, title, can_casual=can_casual, limit=2)
+        mention_cnt = int(thread.get("mention_count") or 0)
         card_id = store.enqueue_impulse(
             topic_type="ongoing_thread",
             title=title,
@@ -1494,9 +1508,9 @@ def _curate_ongoing_threads(
                 "summary": summary,
                 "background": bg,
                 "thread_stage": str(thread["stage"]),
-                "mention_count": int(thread.get("mention_count") or 0),
+                "mention_count": mention_cnt,
             },
-            salience=0.58,
+            salience=0.40 if mention_cnt >= 2 else 0.48,
             trigger_hint="idle",
             ttl_hours=72.0,
             requires_casual=(thread.get("source") == "wander"),
@@ -1516,7 +1530,7 @@ def _curate_memory_echoes(
     now_utc: dt.datetime,
     can_casual: bool,
 ) -> int:
-    """从 diary_entries 捞取 4~45 天前的旧条目，并配 1-2 条后台关联背景，生成 memory_echo。"""
+    """从 diary_entries 捞取 3~14 天前的旧条目，并配 1-2 条后台关联背景，生成 memory_echo。"""
     db_path = config.broker.db_path
     if not db_path.is_file():
         return 0
@@ -1621,6 +1635,135 @@ def _curate_memory_echoes(
     return added
 
 
+def _curate_open_threads(
+    config: AppConfig,
+    store: ImpulseStore,
+    *,
+    now_utc: dt.datetime,
+    can_casual: bool,
+) -> int:
+    """从近 18 小时 QQ/Hermes 对话里识别「聊了一半停住 / 留了后话」的未完话题，供几小时后自然续问。"""
+    proactive_db = config.proactive_db_path
+    if not proactive_db.is_file():
+        return 0
+
+    now_us = dt_to_us(now_utc)
+    cutoff_us = dt_to_us(now_utc - dt.timedelta(hours=18))
+    min_pause_us = 45 * 60 * 1_000_000   # 停顿至少 45 分钟才算告一段落，不抢实时聊天
+    cluster_gap_us = 35 * 60 * 1_000_000  # 相邻两轮间隔 >= 35 分钟切成独立话题段
+    added = 0
+
+    try:
+        con = sqlite3.connect(f"file:{proactive_db.as_posix()}?mode=ro", uri=True, timeout=3)
+        con.row_factory = sqlite3.Row
+        try:
+            rows = con.execute(
+                """
+                SELECT id, client, session_id, occurred_at_us, content
+                FROM events
+                WHERE event_kind = 'human_turn'
+                  AND countable = 1
+                  AND LOWER(client) LIKE 'hermes%'
+                  AND occurred_at_us >= ?
+                ORDER BY session_id ASC, occurred_at_us ASC, id ASC
+                LIMIT 80
+                """,
+                (cutoff_us,),
+            ).fetchall()
+        finally:
+            con.close()
+
+        # 按 session_id 与 35 分钟静音间隔切分成对话片段
+        clusters: list[list[tuple[int, int, str, str]]] = []
+        last_sid = ""
+        last_ts = 0
+        for r in rows:
+            raw = str(r["content"] or "").strip()
+            if not raw or _META_NOISE_RE.search(raw):
+                continue
+            parts = _ASSISTANT_SPLIT_RE.split(raw, maxsplit=1)
+            u_raw = _IMG_WRAP_RE.sub(" ", _USER_PREFIX_RE.sub("", parts[0])).strip()
+            a_raw = parts[1].strip() if len(parts) > 1 else ""
+            u_clean = _clean_snippet(_CODE_FENCE_RE.sub(" ", u_raw), 100)
+            a_clean = _clean_snippet(_CODE_FENCE_RE.sub(" ", a_raw), 110)
+            if not u_clean and not a_clean:
+                continue
+            sid = str(r["session_id"] or "")
+            ts = int(r["occurred_at_us"] or 0)
+            if not clusters or sid != last_sid or (ts - last_ts) >= cluster_gap_us:
+                clusters.append([])
+            clusters[-1].append((int(r["id"]), ts, u_clean, a_clean))
+            last_sid = sid
+            last_ts = ts
+
+        # 从最近到较早检查已停顿的片段（最多入池 2 条）
+        clusters.sort(key=lambda c: c[-1][1], reverse=True)
+        for seg in clusters:
+            end_ts = seg[-1][1]
+            pause_us = now_us - end_ts
+            if pause_us < min_pause_us:
+                continue
+            user_total = sum(len(u) for _, _, u, _ in seg)
+            if user_total < 12:
+                continue
+
+            tail = seg[-2:]
+            tail_text = " ".join(f"{u} {a}" for _, _, u, a in tail)
+            if _WORK_CMD_NOISE_RE.search(tail_text):
+                continue
+            last_asst = seg[-1][3].rstrip()
+            has_open_question = last_asst.endswith(("？", "?"))
+            has_followup_cue = bool(_OPEN_THREAD_CUE_RE.search(tail_text))
+            has_multi_turn = len(seg) >= 2 and user_total >= 24
+
+            if not (has_open_question or has_followup_cue or has_multi_turn):
+                continue
+
+            # 组装清晰的前情小段（最近 2 轮原貌）
+            ts_local = dt.datetime.fromtimestamp(end_ts / 1_000_000).strftime("%H:%M")
+            anchor_user = next((u for _, _, u, _ in reversed(seg) if len(u) >= 8), seg[-1][2] or seg[-1][3])
+            recap_lines: list[str] = []
+            for _, _, u, a in seg[-2:]:
+                if u:
+                    recap_lines.append(f"他说：{u}")
+                if a:
+                    recap_lines.append(f"我回：{a}")
+            recap = "；".join(recap_lines)[:220]
+            if has_open_question:
+                angle = "刚才聊到这儿我顺口问了一句，他可能去忙了还没接，过会儿自然续问一句"
+            elif has_followup_cue:
+                angle = "之前聊到这件事留了后话，过会儿顺口问一句进展或怎么样了"
+            else:
+                angle = "刚才这段聊得挺热但停下了，顺着这个话头自然接着聊一句"
+
+            card_id = store.enqueue_impulse(
+                topic_type="open_thread",
+                title=f"没聊完的话头：{_clean_snippet(anchor_user, 38)}",
+                grounding=f"open_thread:{seg[-1][0]}",
+                context_bundle={
+                    "summary": f"[{ts_local} 聊到一半] {recap}",
+                    "thread_recap": recap,
+                    "background": [],
+                    "tone_hint": angle,
+                    "has_open_question": has_open_question,
+                },
+                salience=0.86 if (has_open_question or has_followup_cue) else 0.80,
+                trigger_hint="any",
+                ttl_hours=14.0,
+                requires_casual=False,
+                opener_mode="callback_riff",
+                energy_level="light",
+                now_utc=now_utc,
+            )
+            if card_id is not None:
+                added += 1
+                if added >= 2:
+                    break
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("curate open_threads failed", exc_info=True)
+    return added
+
+
 def _curate_cross_channel_events(
     config: AppConfig,
     store: ImpulseStore,
@@ -1628,7 +1771,7 @@ def _curate_cross_channel_events(
     now_utc: dt.datetime,
     can_casual: bool,
 ) -> int:
-    """从 ProactiveStore 的跨端 events 表捞取最近 36 小时人类互动，打破单通道失忆。"""
+    """从 ProactiveStore 的跨端 events 表捞取最近 36 小时非本端（如 IDE/桌面）互动，打破单通道失忆。"""
     proactive_db = config.proactive_db_path
     if not proactive_db.is_file():
         return 0
@@ -1645,6 +1788,7 @@ def _curate_cross_channel_events(
                 FROM events
                 WHERE event_kind = 'human_turn'
                   AND countable = 1
+                  AND LOWER(client) NOT LIKE 'hermes%'
                   AND occurred_at_us >= ?
                 ORDER BY occurred_at_us DESC
                 LIMIT 20
@@ -1980,6 +2124,7 @@ def curate_impulses(
     now_dt = ensure_utc(now_utc or target_store.clock.now_utc())
 
     expired = target_store.expire_stale(now_utc=now_dt)
+    open_threads_added = _curate_open_threads(config, target_store, now_utc=now_dt, can_casual=can_casual)
     threads_added = _curate_ongoing_threads(config, target_store, now_utc=now_dt, can_casual=can_casual)
     echoes_added = _curate_memory_echoes(config, target_store, now_utc=now_dt, can_casual=can_casual)
     cross_added = _curate_cross_channel_events(config, target_store, now_utc=now_dt, can_casual=can_casual)
@@ -1997,13 +2142,14 @@ def curate_impulses(
         except Exception:  # noqa: BLE001 —— 发酵严格 fail-open，绝不阻塞策展
             _LOGGER.debug("impulse fermentation skipped/failed", exc_info=True)
 
-    total_added = threads_added + echoes_added + cross_added + box_added + daily_added + care_added + freeform_added
+    total_added = open_threads_added + threads_added + echoes_added + cross_added + box_added + daily_added + care_added + freeform_added
     return {
         "ok": True,
         "expired": expired,
         "added_total": total_added,
         "fermented": fermented_count,
         "added_by_type": {
+            "open_thread": open_threads_added,
             "ongoing_thread": threads_added,
             "memory_echo": echoes_added,
             "cross_channel": cross_added,
