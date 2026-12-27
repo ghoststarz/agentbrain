@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -45,6 +46,8 @@ CREATE TABLE IF NOT EXISTS notes (
     keys_json TEXT DEFAULT '[]',
     keys2_json TEXT DEFAULT '[]',
     trigger_order INTEGER DEFAULT 100,
+    domain TEXT DEFAULT '',
+    fact_kind TEXT DEFAULT 'observed',
     fm_json TEXT NOT NULL,
     mtime REAL NOT NULL,
     hash TEXT NOT NULL,
@@ -66,6 +69,7 @@ CREATE TABLE IF NOT EXISTS sections (
     note_path TEXT NOT NULL,
     section_key TEXT NOT NULL,
     heading TEXT NOT NULL,
+    fact_kind TEXT NOT NULL DEFAULT 'observed',
     first_seen_us INTEGER NOT NULL DEFAULT 0,
     last_ref_us INTEGER NOT NULL DEFAULT 0,
     last_update_us INTEGER NOT NULL DEFAULT 0,
@@ -133,6 +137,7 @@ CREATE TABLE IF NOT EXISTS diary_entries (
     time_hm TEXT NOT NULL,
     author TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL DEFAULT 'daily',
+    occurred_hint TEXT NOT NULL DEFAULT '',
     content TEXT NOT NULL,
     text_hash TEXT NOT NULL,
     mtime REAL NOT NULL
@@ -217,6 +222,120 @@ def connect_db(db_path: Path, *, immediate: bool = False) -> Iterator[sqlite3.Co
         conn.close()
 
 
+_VALID_NOTE_DOMAINS = frozenset({"work", "daily", "creative", "shared"})
+_INFERRED_COMMENT_RE = re.compile(r"<!--\s*fact_kind\s*:\s*inferred\s*-->", re.IGNORECASE)
+_INFERRED_MARKER_RE = re.compile(r"(?:\[印象/待印证\]|\[待印证\]|fact_kind\s*:\s*inferred)", re.IGNORECASE)
+
+
+def derive_note_domain(rel_path: str, title: str, fm: dict[str, Any] | None = None) -> str:
+    """推导笔记所属领域（work / daily / creative / shared / ''）。
+
+    优先读 frontmatter.domain，未显式标注时按路径与标题兜底：
+    - STATE.md 或 FACT-02 / 日常 -> daily
+    - FACT-03 / 创意 -> creative
+    - FACT-01 / 工作 / Decisions / Projects -> work
+    """
+    meta = fm if isinstance(fm, dict) else {}
+    raw_dom = str(meta.get("domain") or "").strip().lower()
+    if raw_dom in _VALID_NOTE_DOMAINS:
+        return raw_dom
+    if raw_dom in {"personal", "life", "casual"}:
+        return "daily"
+
+    norm_path = str(rel_path or "").replace("\\", "/").strip()
+    lower_path = norm_path.lower()
+    stem = Path(norm_path).stem if norm_path else ""
+    lower_stem = stem.lower()
+    clean_title = str(title or "").strip()
+    lower_title = clean_title.lower()
+    note_type = str(meta.get("type") or "").strip().lower()
+
+    if lower_stem == "state" or lower_path.endswith("/state.md") or note_type == "state":
+        return "daily"
+    if lower_stem == "cognition":
+        return "shared"
+    if "fact-02" in lower_stem or "fact-02" in lower_title:
+        return "daily"
+    if "fact-03" in lower_stem or "fact-03" in lower_title:
+        return "creative"
+    if "fact-01" in lower_stem or "fact-01" in lower_title:
+        return "work"
+    if (
+        "/decisions/" in f"/{lower_path}"
+        or "/projects/" in f"/{lower_path}"
+        or note_type in {"decision", "project"}
+        or lower_path.startswith(("10_working/hot.md", "10_working/handoff"))
+    ):
+        return "work"
+    if "日常" in stem or "日常" in clean_title:
+        return "daily"
+    if "创意" in stem or "创意" in clean_title:
+        return "creative"
+    if "工作" in stem or "工作" in clean_title:
+        return "work"
+    return ""
+
+
+def derive_note_fact_kind(fm: dict[str, Any] | None = None) -> str:
+    """推导笔记级 fact_kind（observed | inferred）。"""
+    meta = fm if isinstance(fm, dict) else {}
+    raw_fk = str(meta.get("fact_kind") or "").strip().lower()
+    return "inferred" if raw_fk == "inferred" else "observed"
+
+
+def _extract_inferred_section_keys(raw_text: str, note_fact_kind: str) -> set[str]:
+    """扫描原始 Markdown 中的三级小节，识别标记为 inferred 的小节 key。"""
+    from agentbrain.parse import make_heading_section_key, normalize_section_key
+
+    inferred_keys: set[str] = set()
+    cur_heading = ""
+    cur_lines: list[str] = []
+
+    def _flush_sec() -> None:
+        if not cur_heading:
+            return
+        sec_key: str | None = None
+        checked_first = False
+        for ln in cur_lines:
+            s = ln.strip()
+            if not checked_first and not s:
+                continue
+            if not checked_first:
+                checked_first = True
+                m_key = re.match(r"^<!--\s*section_key:\s*(.+?)\s*-->$", s)
+                if m_key:
+                    raw_k = m_key.group(1)
+                    if "|" in raw_k and "inferred" in raw_k.lower():
+                        raw_k = raw_k.split("|", 1)[0]
+                    sec_key = normalize_section_key(raw_k)
+                    continue
+        resolved = sec_key if sec_key else make_heading_section_key(cur_heading)
+        joined = "\n".join([cur_heading, *cur_lines])
+        if (
+            note_fact_kind == "inferred"
+            or _INFERRED_COMMENT_RE.search(joined)
+            or _INFERRED_MARKER_RE.search(joined)
+        ):
+            inferred_keys.add(resolved)
+
+    for raw_line in str(raw_text or "").splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("### "):
+            _flush_sec()
+            cur_heading = stripped[4:].strip()
+            cur_lines = []
+            continue
+        if stripped.startswith(("# ", "## ")) or stripped == "<!-- agentbrain:managed:end -->":
+            _flush_sec()
+            cur_heading = ""
+            cur_lines = []
+            continue
+        if cur_heading:
+            cur_lines.append(raw_line)
+    _flush_sec()
+    return inferred_keys
+
+
 def _ensure_notes_columns(conn: sqlite3.Connection) -> None:
     """兼容旧库：若 notes 表缺少新字段，通过 ALTER TABLE 原位补齐而不重建库。"""
     existing_cols = {
@@ -228,10 +347,32 @@ def _ensure_notes_columns(conn: sqlite3.Connection) -> None:
         ("keys2_json", "TEXT DEFAULT '[]'"),
         ("trigger_order", "INTEGER DEFAULT 100"),
         ("last_access_us", "INTEGER NOT NULL DEFAULT 0"),
+        ("domain", "TEXT DEFAULT ''"),
+        ("fact_kind", "TEXT DEFAULT 'observed'"),
     )
+    added_cols: set[str] = set()
     for col_name, col_def in migrations:
         if col_name not in existing_cols:
             conn.execute(f"ALTER TABLE notes ADD COLUMN {col_name} {col_def}")
+            added_cols.add(col_name)
+
+    if "domain" in added_cols or "fact_kind" in added_cols:
+        rows = conn.execute("SELECT id, path, title, type, fm_json FROM notes").fetchall()
+        for r in rows:
+            try:
+                fm = json.loads(r["fm_json"] or "{}")
+                if not isinstance(fm, dict):
+                    fm = {}
+            except (TypeError, json.JSONDecodeError):
+                fm = {}
+            if not fm.get("type") and r["type"]:
+                fm = {**fm, "type": r["type"]}
+            dom = derive_note_domain(str(r["path"] or ""), str(r["title"] or ""), fm)
+            fk = derive_note_fact_kind(fm)
+            conn.execute(
+                "UPDATE notes SET domain = ?, fact_kind = ? WHERE id = ?",
+                (dom, fk, int(r["id"])),
+            )
 
 
 def _ensure_chunks_columns(conn: sqlite3.Connection) -> None:
@@ -254,6 +395,7 @@ def _ensure_chunks_columns(conn: sqlite3.Connection) -> None:
             note_path TEXT NOT NULL,
             section_key TEXT NOT NULL,
             heading TEXT NOT NULL,
+            fact_kind TEXT NOT NULL DEFAULT 'observed',
             first_seen_us INTEGER NOT NULL DEFAULT 0,
             last_ref_us INTEGER NOT NULL DEFAULT 0,
             last_update_us INTEGER NOT NULL DEFAULT 0,
@@ -262,6 +404,12 @@ def _ensure_chunks_columns(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    sec_cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(sections)").fetchall()
+    }
+    if "fact_kind" not in sec_cols:
+        conn.execute("ALTER TABLE sections ADD COLUMN fact_kind TEXT NOT NULL DEFAULT 'observed'")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sections_path ON sections(note_path)")
 
 
@@ -277,12 +425,19 @@ def _ensure_diary_tables(conn: sqlite3.Connection) -> None:
             time_hm TEXT NOT NULL,
             author TEXT NOT NULL DEFAULT '',
             kind TEXT NOT NULL DEFAULT 'daily',
+            occurred_hint TEXT NOT NULL DEFAULT '',
             content TEXT NOT NULL,
             text_hash TEXT NOT NULL,
             mtime REAL NOT NULL
         )
         """
     )
+    diary_cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(diary_entries)").fetchall()
+    }
+    if "occurred_hint" not in diary_cols:
+        conn.execute("ALTER TABLE diary_entries ADD COLUMN occurred_hint TEXT DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_diary_entries_rel_path ON diary_entries(rel_path)")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_diary_entries_date_ledger ON diary_entries(entry_date, ledger)"
@@ -528,11 +683,12 @@ def reindex_diary_file(
     entries = parse_diary_file_entries(file_path, clean_ledger)
     written = 0
     for entry in entries:
+        occ_hint = str(entry.get("occurred_hint") or "")
         cur = conn.execute(
             """
             INSERT INTO diary_entries (
-                rel_path, ledger, entry_date, time_hm, author, kind, content, text_hash, mtime
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                rel_path, ledger, entry_date, time_hm, author, kind, occurred_hint, content, text_hash, mtime
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 rel_path,
@@ -541,13 +697,15 @@ def reindex_diary_file(
                 entry["time_hm"],
                 entry["author"],
                 entry["kind"],
+                occ_hint,
                 entry["content"],
                 entry["text_hash"],
                 mtime,
             ),
         )
         entry_id = int(cur.lastrowid)
-        seg_text = segment_for_index(entry["content"])
+        fts_source = f"{occ_hint} {entry['content']}".strip() if occ_hint else entry["content"]
+        seg_text = segment_for_index(fts_source)
         conn.execute(
             "INSERT INTO diary_fts (entry_id, segmented_text) VALUES (?, ?)",
             (entry_id, seg_text),
@@ -803,6 +961,9 @@ def reindex(config: AppConfig) -> ReindexStats:
             keys_json = json.dumps(parsed.keys, ensure_ascii=False)
             keys2_json = json.dumps(parsed.keys2, ensure_ascii=False)
             trigger_order = parsed.order
+            note_domain = derive_note_domain(rel_path, parsed.title, fm)
+            note_fact_kind = derive_note_fact_kind(fm)
+            inferred_sec_keys = _extract_inferred_section_keys(raw_text, note_fact_kind)
             fm_json = json.dumps(fm, ensure_ascii=False)
 
             if prev is None:
@@ -812,9 +973,9 @@ def reindex(config: AppConfig) -> ReindexStats:
                         path, title, type, tags, status, category, confidence,
                         fact_key, valid_from, valid_to, episode,
                         created, updated, last_activated, access_count, pinned, source,
-                        keys_json, keys2_json, trigger_order,
+                        keys_json, keys2_json, trigger_order, domain, fact_kind,
                         fm_json, mtime, hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         rel_path,
@@ -837,6 +998,8 @@ def reindex(config: AppConfig) -> ReindexStats:
                         keys_json,
                         keys2_json,
                         trigger_order,
+                        note_domain,
+                        note_fact_kind,
                         fm_json,
                         mtime,
                         content_hash,
@@ -853,6 +1016,7 @@ def reindex(config: AppConfig) -> ReindexStats:
                         fact_key = ?, valid_from = ?, valid_to = ?, episode = ?,
                         created = ?, updated = ?, last_activated = ?, access_count = ?,
                         pinned = ?, source = ?, keys_json = ?, keys2_json = ?, trigger_order = ?,
+                        domain = ?, fact_kind = ?,
                         fm_json = ?, mtime = ?, hash = ?
                     WHERE id = ?
                     """,
@@ -876,6 +1040,8 @@ def reindex(config: AppConfig) -> ReindexStats:
                         keys_json,
                         keys2_json,
                         trigger_order,
+                        note_domain,
+                        note_fact_kind,
                         fm_json,
                         mtime,
                         content_hash,
@@ -898,20 +1064,22 @@ def reindex(config: AppConfig) -> ReindexStats:
                     (note_id, idx, chunk_text, seg, sec_key, sec_heading),
                 )
 
-            # 维护 sections 表：新行写入 first_seen_us；已有行只更新 heading，绝不清零引用/更新时间戳
+            # 维护 sections 表：新行写入 first_seen_us；已有行只更新 heading 与 fact_kind，绝不清零引用/更新时间戳
             active_section_keys: set[str] = set()
             for sec in parsed.sections:
                 active_section_keys.add(sec.key)
+                sec_fk = "inferred" if sec.key in inferred_sec_keys else note_fact_kind
                 conn.execute(
                     """
                     INSERT INTO sections (
-                        note_path, section_key, heading,
+                        note_path, section_key, heading, fact_kind,
                         first_seen_us, last_ref_us, last_update_us, archived_at_utc
-                    ) VALUES (?, ?, ?, ?, 0, 0, NULL)
+                    ) VALUES (?, ?, ?, ?, ?, 0, 0, NULL)
                     ON CONFLICT(note_path, section_key) DO UPDATE SET
-                        heading = excluded.heading
+                        heading = excluded.heading,
+                        fact_kind = excluded.fact_kind
                     """,
-                    (rel_path, sec.key, sec.heading, reindex_now_us),
+                    (rel_path, sec.key, sec.heading, sec_fk, reindex_now_us),
                 )
             if active_section_keys:
                 placeholders = ",".join("?" for _ in active_section_keys)

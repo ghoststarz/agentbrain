@@ -497,7 +497,7 @@ def test_p3_agy_rules_loads_tool_rules_dynamically(
     assert "DYNAMIC-TOOL-RULES-V1" not in out2
 
 
-def test_p3_prompt_assets_alignment() -> None:
+def test_p3_prompt_assets_alignment(tmp_path: Path) -> None:
     sa_text = load_prompt("section_audit")
     assert "英文点分键" not in sa_text
     for root in ("记忆系统", "通道", "自主行动", "人格", "工具", "桌面", "工作", "日常"):
@@ -506,7 +506,9 @@ def test_p3_prompt_assets_alignment() -> None:
     sys_text = load_prompt("review_system")
     assert "LAPTOP-SJD5R344" not in sys_text
     assert "设备.远程" not in sys_text
-    assert "`Lily.md`、`STATE.md`、`BOX.md`" in sys_text
+    assert "`STATE.md`、`BOX.md`、`_Overview.md`、`COGNITION.md`" in sys_text
+    lily_sys_text = load_prompt("review_system", config=_make_cfg(tmp_path))
+    assert "`Lily.md`" in lily_sys_text and "`STATE.md`" in lily_sys_text and "`BOX.md`" in lily_sys_text
     for slot in ("状态.现在", "状态.这几天", "状态.空间", "状态.想添", "状态.念头"):
         assert slot in sys_text
 

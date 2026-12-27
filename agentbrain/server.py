@@ -22,7 +22,7 @@ from agentbrain.atomic import atomic_write_text, file_lock
 from agentbrain.box import box_path, strip_box_vault_section, unread_items
 from agentbrain.config import AppConfig
 from agentbrain.conflicts import ack_notices, list_pending_notices
-from agentbrain.diary import DiaryGateError, append_diary, read_diary, today_diary_status
+from agentbrain.diary import DiaryGateError, append_diary, parse_diary_entry_line, read_diary, today_diary_status
 from agentbrain.handoff import read_handoff, upsert_handoff
 from agentbrain.impulse import ImpulseStore, curate_impulses
 from agentbrain.index import (
@@ -60,8 +60,9 @@ from agentbrain.render import (
 from agentbrain.retrieve import filter_hits_for_inject, search_media as _retrieve_search_media, search_notes
 
 try:
-    from agentbrain.focus_guard import should_recall_diary
+    from agentbrain.focus_guard import resolve_domain_filter, should_recall_diary
 except ImportError:  # pragma: no cover - 优雅兜底
+    resolve_domain_filter = None  # type: ignore[assignment]
     should_recall_diary = None  # type: ignore[assignment]
 
 try:
@@ -100,7 +101,9 @@ _PERSONA_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 _PERSONA_DEPRECATED_LINE_RE = re.compile(r"(?m)^\s*>\s*已废止[^\n]*\n?")
 _PERSONA_H1_RE = re.compile(r"(?m)\A\s*#\s+.*?\n+")
 _PERSONA_META_SECTION_RE = re.compile(r"(?ms)^##\s*(?:关联|来源)[^\n]*\n.*?(?=^##\s|\Z)")
-_PERSONA_DIARY_LINE_RE = re.compile(r"^-\s*\[(\d{2}:\d{2}:\d{2})\]\s*(?:\([^)]*\))?\s*(.*)$")
+_PERSONA_DIARY_LINE_RE = re.compile(
+    r"^-\s*\[(\d{2}:\d{2}(?::\d{2})?)\]\s*(?:\([A-Za-z][A-Za-z0-9_.:-]{0,31}\))?\s*(.*)$"
+)
 _PERSONA_DIARY_META_RE = re.compile(r"触发器|（空）|\(空\)|插件|预算|ticker|NO_REPLY")
 _PERSONA_ALLOWED_PARTS = frozenset({"state", "recent_private", "box_inbox", "time_gap"})
 
@@ -116,7 +119,18 @@ _SAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 _TITLE_ID_ANCHOR_RE = re.compile(r"[A-Za-z]+[-_]?\d+(?:[-_]\d+)*")
 _NOTE_API_ALLOWED_PREFIXES = ("20_longterm/", "10_working/")
 _NOTE_API_MAX_CONTENT_CHARS = 20000
-_ENTITIES_WHITELIST_LOWER = frozenset({"lily.md", "state.md", "box.md"})
+_DEFAULT_ENTITY_WHITELIST = ("STATE.md", "BOX.md", "_Overview.md", "COGNITION.md")
+_WORK_FOCUS_TTL_SECONDS = 1800.0
+_EXPLICIT_RESUME_RE = re.compile(r"(?:回到刚才|接着刚才|继续刚才|刚才那|接着上面|回到上面)")
+_SHORT_WORK_ANAPHORA_RE = re.compile(
+    r"(?:继续|接着刚才|回到刚才|刚才那|第二条|第一条|第三条|下一条|接着查|继续查|继续核查|接着核查|继续看|接着看)"
+)
+_ANAPHORA_STRIP_RE = re.compile(
+    r"(?:先停一下|插个正事|麻烦|劳烦|帮我|请问|一下|接着刚才|回到刚才|继续刚才|刚才那|继续|第二条|第一条|第三条|下一条)"
+)
+_WORK_MEDIA_TAGS_LOWER = frozenset(
+    {"work", "project", "dev", "code", "design_ref", "architecture", "ui", "bug", "工作", "项目", "架构", "设计参考", "技术"}
+)
 _BOX_PROTECTED_PATHS_LOWER = frozenset(
     {"20_longterm/entities/box.md"}
     | {
@@ -125,6 +139,121 @@ _BOX_PROTECTED_PATHS_LOWER = frozenset(
         if Path(p).name.lower() == "box.md"
     }
 )
+
+
+def _resolve_persona_fields(config: AppConfig) -> dict[str, Any]:
+    """动态读取 PersonaConfig（零硬编码特定人格名称，兼容未配置 persona 的旧夹具）。"""
+    persona = getattr(config.memory, "persona", None)
+    profile_str = str(getattr(config.memory, "profile", "") or "").strip()
+    derived_name = (
+        profile_str.capitalize()
+        if (profile_str and profile_str.lower() not in ("default", "work"))
+        else "Assistant"
+    )
+    enabled = bool(getattr(persona, "enabled", True)) if persona is not None else True
+    raw_name = str(getattr(persona, "agent_name", "") or "").strip() if persona is not None else ""
+    agent_name = raw_name or derived_name
+    self_pronoun = (
+        str(getattr(persona, "self_pronoun", "我") or "我").strip()
+        if persona is not None
+        else "我"
+    )
+    user_chat_pronoun = (
+        str(getattr(persona, "user_chat_pronoun", "你") or "你").strip()
+        if persona is not None
+        else "你"
+    )
+    user_diary_label = (
+        str(getattr(persona, "user_diary_label", "他") or "他").strip()
+        if persona is not None
+        else "他"
+    )
+    raw_forbidden = (
+        getattr(persona, "forbidden_self_pronouns", ("她",))
+        if persona is not None
+        else ("她",)
+    )
+    forbidden = tuple(str(x).strip() for x in (raw_forbidden or ()) if str(x).strip())
+
+    raw_wl = (
+        getattr(persona, "entity_whitelist", _DEFAULT_ENTITY_WHITELIST)
+        if persona is not None
+        else _DEFAULT_ENTITY_WHITELIST
+    )
+    whitelist: list[str] = [str(x).strip() for x in (raw_wl or ()) if str(x).strip()]
+    cog_file = (
+        str(getattr(persona, "cognition_file", "COGNITION.md") or "COGNITION.md").strip()
+        if persona is not None
+        else "COGNITION.md"
+    )
+    if cog_file and cog_file.lower() not in {w.lower() for w in whitelist}:
+        whitelist.append(cog_file)
+    if agent_name and agent_name != "Assistant":
+        agent_md = f"{agent_name}.md"
+        if agent_md.lower() not in {w.lower() for w in whitelist}:
+            whitelist.append(agent_md)
+
+    return {
+        "enabled": enabled,
+        "agent_name": agent_name,
+        "self_pronoun": self_pronoun,
+        "user_chat_pronoun": user_chat_pronoun,
+        "user_diary_label": user_diary_label,
+        "forbidden_self_pronouns": forbidden,
+        "entity_whitelist": tuple(whitelist),
+    }
+
+
+def _build_perspective_note(config: AppConfig, *, for_impulse: bool = False) -> str:
+    """根据当前 PersonaConfig 动态拼装视角锚定提示语。"""
+    pf = _resolve_persona_fields(config)
+    if not pf["enabled"]:
+        return ""
+    self_p = pf["self_pronoun"]
+    agent_name = pf["agent_name"]
+    user_chat = pf["user_chat_pronoun"]
+    user_diary = pf["user_diary_label"]
+    forbidden: tuple[str, ...] = pf["forbidden_self_pronouns"]
+
+    self_desc = f"{self_p}（{agent_name}）" if agent_name else self_p
+    if forbidden:
+        forbid_joined = "、".join(f"「{p}」" for p in forbidden)
+        forbid_tail = f"绝不自称{forbid_joined}或称眼前人为「{user_diary}」。"
+    else:
+        forbid_tail = f"绝不称眼前人为「{user_diary}」。"
+
+    if for_impulse:
+        return (
+            f"以下素材由{self_desc}以第一人称记下，文中「{user_diary}」即此刻要发消息的「{user_chat}」；"
+            f"开口一律自称「{self_p}」、称对方「{user_chat}」，{forbid_tail}"
+        )
+    return (
+        f"以下内容由{self_desc}以第一人称记下，文中「{user_diary}」即此刻正在对话的「{user_chat}」；"
+        f"回复时一律自称「{self_p}」、称对方「{user_chat}」，{forbid_tail}"
+    )
+
+
+def _is_work_media_hit(hit: dict[str, Any]) -> bool:
+    """专注工作态下过滤 40_Media：仅保留显式关联工作/项目的视觉参考资产，屏蔽私人生活收藏。"""
+    if bool(hit.get("private")):
+        return False
+    tags = [str(t).strip().lower() for t in (hit.get("tags") or []) if str(t).strip()]
+    related = [str(r).strip() for r in (hit.get("related") or []) if str(r).strip()]
+    has_work_rel = any(
+        r.upper().startswith(("PROJ-", "ADR-", "FACT-01"))
+        or "工作" in r
+        or "项目" in r
+        for r in related
+    )
+    if has_work_rel:
+        return True
+    if any("fact-02" in r.lower() or "日常" in r or r.lower() == "state" for r in related):
+        return False
+    return any(
+        t in _WORK_MEDIA_TAGS_LOWER
+        or any(k in t for k in ("work", "proj", "工作", "项目", "架构"))
+        for t in tags
+    )
 
 
 def _is_box_note_path(rel_path: str) -> bool:
@@ -285,6 +414,7 @@ class BrokerService:
         self._audit_lock = threading.Lock()
         self._cooldown_lock = threading.Lock()
         self._cooldowns: dict[tuple[str, str], dict[str, int]] = {}
+        self._work_focus_stack: dict[tuple[str, str], dict[str, Any]] = {}
         self._default_cooldown_turns: int = 5
         self._cooldown_max_sessions: int = 256
         self._soul_drift_cache: tuple[int, int, int, int, bool] | None = None
@@ -482,6 +612,18 @@ class BrokerService:
 
     def _prune_cooldowns_locked(self) -> None:
         """在持有 _cooldown_lock 时清理空会话与超上限的旧会话键，防止内存无限增长。"""
+        now_mono = time.monotonic()
+        stale_focus = [
+            k
+            for k, v in self._work_focus_stack.items()
+            if now_mono - float(v.get("ts") or 0.0) > _WORK_FOCUS_TTL_SECONDS
+        ]
+        for k in stale_focus:
+            self._work_focus_stack.pop(k, None)
+        while len(self._work_focus_stack) > self._cooldown_max_sessions:
+            oldest_f = next(iter(self._work_focus_stack))
+            self._work_focus_stack.pop(oldest_f, None)
+
         if len(self._cooldowns) <= self._cooldown_max_sessions:
             return
         empty_keys = [k for k, v in self._cooldowns.items() if not v]
@@ -490,6 +632,26 @@ class BrokerService:
         while len(self._cooldowns) > self._cooldown_max_sessions:
             oldest = next(iter(self._cooldowns))
             self._cooldowns.pop(oldest, None)
+
+    def invalidate_search_cooldowns(self, note_path: str = "", section_key: str = "") -> int:
+        """清理会话检索冷却缓存（纠错覆写/撤回后立即可重召回最新内容）。"""
+        clean_path = str(note_path or "").replace("\\", "/").strip()
+        clean_sec = str(section_key or "").strip()
+        cleared = 0
+        with self._cooldown_lock:
+            if not clean_path:
+                cleared = sum(len(v) for v in self._cooldowns.values())
+                self._cooldowns.clear()
+                return cleared
+            target_exact = f"{clean_path}#{clean_sec}" if clean_sec else ""
+            for session_cd in self._cooldowns.values():
+                for cd_slot in list(session_cd.keys()):
+                    if cd_slot == clean_path or (
+                        target_exact and cd_slot == target_exact
+                    ) or (not clean_sec and cd_slot.startswith(f"{clean_path}#")):
+                        del session_cd[cd_slot]
+                        cleared += 1
+        return cleared
 
     def _call_search_notes(
         self,
@@ -503,6 +665,7 @@ class BrokerService:
         path_prefix: str | None = None,
         include_connected: bool | None = None,
         include_excerpt: bool | None = None,
+        exclude_domains: set[str] | frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "k_override": k_override,
@@ -520,6 +683,8 @@ class BrokerService:
             kwargs["note_types"] = note_types
         if path_prefix:
             kwargs["path_prefix"] = path_prefix
+        if exclude_domains:
+            kwargs["exclude_domains"] = exclude_domains
         return search_notes(self.config, query, **kwargs)
 
     def _resolve_diary_search_fn(self):
@@ -685,6 +850,7 @@ class BrokerService:
         query: str,
         include_media: str,
         can_casual: bool,
+        focused_work: bool = False,
     ) -> None:
         """按 include_media 策略附带精选多模态记忆命中（物理隔离，不混入主 hits）。"""
         if not self.config.memory.media.enabled:
@@ -712,8 +878,58 @@ class BrokerService:
         except Exception as exc:  # noqa: BLE001 —— fail-open
             _logger.debug("search_media failed during /v1/search (ignored): %s", exc)
             hits = []
+        if focused_work and include_media == "auto":
+            hits = [h for h in hits if _is_work_media_hit(h)]
         if hits:
             result["media_hits"] = hits
+
+    def _maybe_attach_cognitive_overlay(
+        self,
+        result: dict[str, Any],
+        *,
+        query: str,
+        client_id: str,
+        session_id: str,
+        focused_work: bool,
+        is_resume: bool,
+    ) -> None:
+        """Phase 4 SERA 前台快脑钩子（0 LLM 调用，cognition 未安装或异常时静默 fail-open）。"""
+        try:
+            from agentbrain import cognition  # type: ignore[attr-defined]
+        except ImportError:
+            return
+        try:
+            obs_fn = getattr(cognition, "observe_turn_feedback", None)
+            if callable(obs_fn):
+                obs_fn(
+                    self.config,
+                    query,
+                    client_id=client_id,
+                    session_id=session_id,
+                )
+        except Exception as exc:  # noqa: BLE001
+            _logger.debug("cognition.observe_turn_feedback failed (ignored): %s", exc)
+        try:
+            recall_fn = getattr(cognition, "recall_cognitive_overlay", None)
+            if not callable(recall_fn):
+                return
+            overlay = recall_fn(
+                self.config,
+                query,
+                client_id=client_id,
+                session_id=session_id,
+                focused_work=focused_work,
+                explicit_resume=is_resume,
+            )
+            if isinstance(overlay, dict):
+                stance_block = str(overlay.get("stance_block") or "").strip()
+                pursuit_block = str(overlay.get("pursuit_block") or "").strip()
+                if stance_block:
+                    result["stance_block"] = stance_block
+                if pursuit_block:
+                    result["pursuit_block"] = pursuit_block
+        except Exception as exc:  # noqa: BLE001
+            _logger.debug("cognition.recall_cognitive_overlay failed (ignored): %s", exc)
 
     def save_media(
         self,
@@ -880,11 +1096,18 @@ class BrokerService:
             raw_content = str(file_entry.get("content") or "")
             bullets: list[tuple[str, str]] = []
             for raw_line in raw_content.splitlines():
-                m = _PERSONA_DIARY_LINE_RE.match(raw_line.strip())
-                if not m:
-                    continue
-                time_str = m.group(1)
-                body = " ".join(m.group(2).split()).strip()
+                parsed_ln = parse_diary_entry_line(raw_line)
+                if parsed_ln is not None:
+                    time_str = parsed_ln["time_raw"]
+                    occ_h = parsed_ln["occurred_hint"]
+                    clean_c = " ".join(parsed_ln["content"].split()).strip()
+                    body = f"(事发: {occ_h}) {clean_c}".strip() if occ_h else clean_c
+                else:
+                    m = _PERSONA_DIARY_LINE_RE.match(raw_line.strip())
+                    if not m:
+                        continue
+                    time_str = m.group(1)
+                    body = " ".join(m.group(2).split()).strip()
                 if not body or _PERSONA_DIARY_META_RE.search(body):
                     continue
                 bullets.append((time_str, body))
@@ -921,8 +1144,36 @@ class BrokerService:
         return out
 
     def _compute_time_gap_for_persona(self) -> dict[str, Any]:
-        """估算最近一次活动（索引更新或 STATE.md 修改）距今分钟数。"""
-        latest_dt: dt.datetime | None = None
+        """计算距最近一次真人互动（proactive.db human_turn）的分钟数，并与后台活动时间严格分离。"""
+        human_dt: dt.datetime | None = None
+        proactive_db = self.config.proactive_db_path
+        if proactive_db.exists():
+            try:
+                with connect_db(proactive_db) as pconn:
+                    row = pconn.execute(
+                        """
+                        SELECT occurred_at_us, occurred_at_utc
+                        FROM events
+                        WHERE event_kind = 'human_turn' AND countable = 1
+                        ORDER BY occurred_at_us DESC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                    if row is not None:
+                        if row["occurred_at_us"] is not None:
+                            human_dt = dt.datetime.fromtimestamp(
+                                int(row["occurred_at_us"]) / 1_000_000,
+                                tz=dt.timezone.utc,
+                            )
+                        elif row["occurred_at_utc"]:
+                            ts = dt.datetime.fromisoformat(str(row["occurred_at_utc"]))
+                            if ts.tzinfo is None:
+                                ts = ts.replace(tzinfo=dt.timezone.utc)
+                            human_dt = ts.astimezone(dt.timezone.utc)
+            except Exception:  # noqa: BLE001
+                pass
+
+        bg_dt: dt.datetime | None = None
         db_path = self.config.broker.db_path
         if db_path.exists():
             try:
@@ -935,23 +1186,33 @@ class BrokerService:
                         ts = dt.datetime.fromisoformat(str(row["updated_at"]))
                         if ts.tzinfo is None:
                             ts = ts.replace(tzinfo=dt.timezone.utc)
-                        latest_dt = ts.astimezone(dt.timezone.utc)
+                        bg_dt = ts.astimezone(dt.timezone.utc)
             except Exception:  # noqa: BLE001
                 pass
         state_file = self.config.profile_dir / "20_LongTerm" / "Entities" / "STATE.md"
         if state_file.is_file():
             try:
                 st_dt = dt.datetime.fromtimestamp(state_file.stat().st_mtime, tz=dt.timezone.utc)
-                if latest_dt is None or st_dt > latest_dt:
-                    latest_dt = st_dt
+                if bg_dt is None or st_dt > bg_dt:
+                    bg_dt = st_dt
             except OSError:
                 pass
-        if latest_dt is None:
-            return {"minutes": None, "last_activity_at": None}
-        mins = max(0, int((dt.datetime.now(dt.timezone.utc) - latest_dt).total_seconds() // 60))
+
+        human_iso = human_dt.isoformat(timespec="seconds") if human_dt is not None else None
+        bg_iso = bg_dt.isoformat(timespec="seconds") if bg_dt is not None else None
+        if human_dt is None:
+            return {
+                "minutes": None,
+                "last_activity_at": None,
+                "last_human_interaction_at": None,
+                "last_background_activity_at": bg_iso,
+            }
+        mins = max(0, int((dt.datetime.now(dt.timezone.utc) - human_dt).total_seconds() // 60))
         return {
             "minutes": mins,
-            "last_activity_at": latest_dt.isoformat(timespec="seconds"),
+            "last_activity_at": human_iso,
+            "last_human_interaction_at": human_iso,
+            "last_background_activity_at": bg_iso,
         }
 
     def persona_context(
@@ -983,10 +1244,7 @@ class BrokerService:
             "ok": True,
             "profile": self.config.memory.profile,
             "parts": parts,
-            "perspective_note": (
-                "以下内容由我（Lily）以第一人称记下，文中「他」即此刻正在对话的「你」；"
-                "回复时一律自称「我」、称对方「你」，绝不自称「她」或称眼前人为「他」。"
-            ),
+            "perspective_note": _build_perspective_note(self.config, for_impulse=False),
         }
         remaining = max_chars
 
@@ -1063,6 +1321,25 @@ class BrokerService:
         raw_inc_exc = payload.get("include_excerpt")
         include_excerpt = bool(raw_inc_exc) if raw_inc_exc is not None else None
 
+        explicit_excl = _parse_str_list(payload.get("exclude_domains")) if payload.get("exclude_domains") is not None else []
+        exclude_domains: set[str] | frozenset[str] = frozenset(explicit_excl)
+        focused_work = False
+        is_explicit_resume = bool(_EXPLICIT_RESUME_RE.search(query))
+
+        if inject_mode and resolve_domain_filter is not None:
+            try:
+                dom_policy = resolve_domain_filter(
+                    query,
+                    channel=channel,
+                    mode=mode,
+                    client_can_casual=can_casual,
+                    config=self.config,
+                )
+                focused_work = bool(dom_policy.get("focused_work", False))
+                exclude_domains = exclude_domains | (dom_policy.get("exclude_domains") or frozenset())
+            except Exception as exc:  # noqa: BLE001
+                _logger.debug("resolve_domain_filter failed (ignored): %s", exc)
+
         if not session_id:
             result = self._call_search_notes(
                 query,
@@ -1073,6 +1350,7 @@ class BrokerService:
                 path_prefix=path_prefix,
                 include_connected=include_connected,
                 include_excerpt=include_excerpt,
+                exclude_domains=exclude_domains,
             )
             raw_hits = list(result.get("hits") or [])
             if inject_mode:
@@ -1090,7 +1368,17 @@ class BrokerService:
                 query=query,
                 include_media=include_media,
                 can_casual=can_casual,
+                focused_work=focused_work,
             )
+            if inject_mode:
+                self._maybe_attach_cognitive_overlay(
+                    result,
+                    query=query,
+                    client_id=client_id,
+                    session_id="",
+                    focused_work=focused_work,
+                    is_resume=is_explicit_resume,
+                )
             revision = get_current_revision(self.config)
             result["revision"] = revision
             latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -1112,6 +1400,10 @@ class BrokerService:
             return result
 
         cd_key = (client_id, session_id)
+        now_mono = time.monotonic()
+        effective_search_query = query
+        is_work_resume = False
+
         with self._cooldown_lock:
             self._prune_cooldowns_locked()
             session_cd = self._cooldowns.setdefault(cd_key, {})
@@ -1122,8 +1414,34 @@ class BrokerService:
                 session_cd[p] -= 1
             blocked = set(session_cd.keys())
 
+            saved_focus = self._work_focus_stack.get(cd_key)
+            if (
+                saved_focus is not None
+                and now_mono - float(saved_focus.get("ts") or 0.0) <= _WORK_FOCUS_TTL_SECONDS
+                and not focused_work
+                and (
+                    is_explicit_resume
+                    or (len(query) <= 24 and bool(_SHORT_WORK_ANAPHORA_RE.search(query)))
+                )
+                and (
+                    not bool(saved_focus.get("last_turn_was_work", False))
+                    or len(query) <= 20
+                )
+            ):
+                saved_kw = str(saved_focus.get("keywords") or "").strip()
+                if saved_kw:
+                    effective_search_query = f"{query} {saved_kw}".strip()
+                    is_work_resume = True
+                    focused_work = True
+                    if inject_mode:
+                        exclude_domains = exclude_domains | frozenset({"daily"})
+                    for resume_slot in saved_focus.get("cooldown_slots") or ():
+                        blocked.discard(str(resume_slot))
+                    for resume_path in saved_focus.get("paths") or ():
+                        blocked.discard(str(resume_path))
+
         result = self._call_search_notes(
-            query,
+            effective_search_query,
             k_override=k_override,
             hops_override=hops_override,
             cooldown_blocked=blocked,
@@ -1132,33 +1450,77 @@ class BrokerService:
             path_prefix=path_prefix,
             include_connected=include_connected,
             include_excerpt=include_excerpt,
+            exclude_domains=exclude_domains,
         )
         raw_hits = list(result.get("hits") or [])
         if inject_mode:
             result = filter_hits_for_inject(result, self.config.memory.proactive.prefetch_min_score)
 
+        final_hits = list(result.get("hits") or [])
         with self._cooldown_lock:
             session_cd = self._cooldowns.setdefault(cd_key, {})
-            for hit in result.get("hits", []):
-                hit_path = str(hit.get("path") or "")
+            new_slots: list[str] = []
+            new_paths: list[str] = []
+            for hit in final_hits:
+                hit_path = str(hit.get("path") or "").strip()
                 if hit_path:
-                    session_cd[hit_path] = self._default_cooldown_turns
+                    sec_key = str(hit.get("section_key") or "").strip()
+                    cd_slot = f"{hit_path}#{sec_key}" if sec_key else hit_path
+                    session_cd[cd_slot] = self._default_cooldown_turns
+                    new_slots.append(cd_slot)
+                    new_paths.append(hit_path)
+
+            if focused_work:
+                if is_work_resume and cd_key in self._work_focus_stack:
+                    entry = self._work_focus_stack[cd_key]
+                    entry["ts"] = now_mono
+                    entry["last_turn_was_work"] = True
+                    if new_slots:
+                        entry["cooldown_slots"] = tuple(dict.fromkeys([*entry.get("cooldown_slots", ()), *new_slots]))
+                    if new_paths:
+                        entry["paths"] = tuple(dict.fromkeys([*entry.get("paths", ()), *new_paths]))
+                else:
+                    cleaned_kw = " ".join(_ANAPHORA_STRIP_RE.sub(" ", query).split()).strip()
+                    if len(cleaned_kw) >= 2:
+                        self._work_focus_stack[cd_key] = {
+                            "keywords": cleaned_kw[:160],
+                            "cooldown_slots": tuple(new_slots),
+                            "paths": tuple(new_paths),
+                            "ts": now_mono,
+                            "last_turn_was_work": True,
+                        }
+            elif cd_key in self._work_focus_stack:
+                self._work_focus_stack[cd_key]["last_turn_was_work"] = False
             self._prune_cooldowns_locked()
 
+        eff_inc_diary = "never" if is_work_resume and include_diary == "auto" else include_diary
         diary_decision, diary_hits_count = self._maybe_attach_diary_hits(
             result,
             query=query,
-            include_diary=include_diary,
+            include_diary=eff_inc_diary,
             channel=channel,
             mode=mode,
             can_casual=can_casual,
         )
+        if is_work_resume and include_diary == "auto":
+            result["diary_gate_reason"] = "focused_work"
+            diary_decision = "deny:focused_work"
         self._maybe_attach_media_hits(
             result,
-            query=query,
+            query=effective_search_query,
             include_media=include_media,
             can_casual=can_casual,
+            focused_work=focused_work,
         )
+        if inject_mode:
+            self._maybe_attach_cognitive_overlay(
+                result,
+                query=query,
+                client_id=client_id,
+                session_id=session_id,
+                focused_work=focused_work,
+                is_resume=bool(is_explicit_resume or is_work_resume),
+            )
         revision = get_current_revision(self.config)
         result["revision"] = revision
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -1502,11 +1864,14 @@ class BrokerService:
                 if prev_title:
                     title_raw = prev_title
             else:
-                if is_entities_dir and f"{safe_stem}.md".lower() not in _ENTITIES_WHITELIST_LOWER:
+                pf = _resolve_persona_fields(self.config)
+                entities_wl_lower = {w.lower() for w in pf["entity_whitelist"]}
+                if is_entities_dir and f"{safe_stem}.md".lower() not in entities_wl_lower:
+                    wl_label = " / ".join(pf["entity_whitelist"])
                     raise ServiceError(
                         400,
                         "invalid_request",
-                        f"20_LongTerm/Entities/ 仅允许白名单文件 (Lily.md / STATE.md / BOX.md)，禁止新建: {safe_stem}.md",
+                        f"20_LongTerm/Entities/ 仅允许白名单文件 ({wl_label})，禁止新建: {safe_stem}.md",
                     )
                 target_file = target_dir / f"{safe_stem}.md"
                 if target_file.exists():
@@ -1785,6 +2150,7 @@ class BrokerService:
                         content=str(payload.get("content") or ""),
                         author=identity.display_source,
                         kind=str(payload.get("kind") or "daily"),
+                        occurred_hint=str(payload.get("occurred_hint") or "").strip(),
                         can_casual=identity.can_casual,
                     )
                 # 日记正文不进检索、不进 boot，但「今日日记」那一行状态会写进
@@ -1971,10 +2337,7 @@ class BrokerService:
             "impulse": card,
             "user_state": user_state,
             "rhythm_slot": rhythm_profile.get("current_slot"),
-            "perspective_note": (
-                "以下素材由我（Lily）以第一人称记下，文中「他」即此刻要发消息的「你」；"
-                "开口一律自称「我」、称对方「你」，绝不自称「她」或称眼前人为「他」。"
-            ),
+            "perspective_note": _build_perspective_note(self.config, for_impulse=True),
         }
         if focus_info is not None:
             out["focus_guard"] = focus_info

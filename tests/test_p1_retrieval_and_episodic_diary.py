@@ -379,8 +379,8 @@ def test_s2_case_insensitive_exclusions_and_diary_table_isolation(isolated_env: 
         ("heartbeat #42 alive", {}, False, "system_or_policy"),
         ("   ", {}, False, "trivial"),
         ("???", {}, False, "trivial"),
-        # --- 类别 2：显式放松通道（含代码/堆栈降噪覆盖） ---
-        ("帮我看个 pytest 报错", {"mode": "chat"}, True, "casual_channel"),
+        # --- 类别 2：显式放松通道（含代码/堆栈与纯强工程请求降噪覆盖） ---
+        ("帮我看个 pytest 报错", {"mode": "chat"}, False, "focused_work"),
         ("在干嘛呀", {"channel": "qq"}, True, "casual_channel"),
         ("晚饭吃啥", {"channel": "weixin"}, True, "casual_channel"),
         ("自主漫步一下", {"channel": "autonomous"}, True, "casual_channel"),

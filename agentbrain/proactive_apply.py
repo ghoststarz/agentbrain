@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import inspect
 import json
+import logging
 import re
 import threading
 from dataclasses import dataclass, field
@@ -26,14 +28,24 @@ from agentbrain.diary import (
     strip_wander_prefix,
 )
 from agentbrain.handoff import handoff_path, read_handoff, upsert_handoff
+from agentbrain.impulse import invalidate_impulses_by_retraction, resolve_impulse_persona
 from agentbrain.index import reindex
 from agentbrain.proactive import ClaimedJob, LeaseMismatchError, ProactiveStore, StoredEvent
 from agentbrain.box import BOX_REL, DEFAULT_BOX_TEXT, append_outbox, box_path, mark_received
 from agentbrain.proactive_clock import Clock, SystemClock, ensure_utc
 from agentbrain.retrieve import search_notes
 
+_LOGGER = logging.getLogger(__name__)
+
 MANAGED_START = "<!-- agentbrain:managed:start -->"
 MANAGED_END = "<!-- agentbrain:managed:end -->"
+
+COGNITION_OP_TYPES = frozenset({
+    "tension_capture",
+    "lens_upsert",
+    "lens_split",
+    "axiom_crystallize",
+})
 
 ALLOWED_OP_TYPES = frozenset({
     "longterm_upsert",
@@ -41,10 +53,23 @@ ALLOWED_OP_TYPES = frozenset({
     "hot_update",
     "handoff_upsert",
     "diary_append",
-    # BOX.md（与他交换小东西的盒子）：收件打勾、发件追加；保险柜永不读写
+    # BOX.md（交换小东西的盒子）：收件打勾、发件追加；保险柜永不读写
     "box_send",
     "box_receive",
+    *COGNITION_OP_TYPES,
 })
+
+VALID_FACT_KINDS = frozenset({"observed", "inferred"})
+_CIRCULAR_PROVENANCE_PREFIXES = (
+    "diary:",
+    "state:",
+    "wander:",
+    "recent_diary:",
+    "today_diary:",
+    "my_state:",
+)
+_INFERRED_SECTION_PREFIX = "[印象/待印证] "
+_AUTO_SELF_EVENT_RE = re.compile(r"^\s*(?:User:\s*)?\[内部触发")
 
 _LONGTERM_DIRS: dict[str, str] = {
     "fact": "20_LongTerm/Facts",
@@ -73,9 +98,12 @@ _EVIDENCE_LEVELS = frozenset({"report", "delivered", "verified"})
 _EVIDENCE_RANK: dict[str, int] = {"report": 0, "delivered": 1, "verified": 2}
 _SEQ_PREFIX_BY_TYPE: dict[str, str] = {"fact": "FACT", "decision": "ADR", "project": "PROJ"}
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)")
-_DIARY_LINE_RE = re.compile(r"^-\s*\[\d{2}:\d{2}:\d{2}\](?:\s*\([^)]*\))?\s+(.*)$")
+_DIARY_LINE_RE = re.compile(
+    r"^-\s*\[\d{2}:\d{2}:\d{2}\](?:\s*\((?:[A-Za-z][A-Za-z0-9_.:-]{0,31}|事发[:：]\s*[^)]+)\))*\s+(.*)$"
+)
 _PROJECT_EV_LINE_RE = re.compile(r"(?im)^\s*(?:evidence_level|verification_status)\s*:\s*.*$")
 _SECTION_KEY_COMMENT_RE = re.compile(r"^<!--\s*section_key:\s*(.+?)\s*-->$")
+_FACT_KIND_COMMENT_RE = re.compile(r"^<!--\s*fact_kind:\s*(.+?)\s*-->$")
 _DEPRECATED_LINE_PREFIX = "> 已废止（"
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -304,7 +332,10 @@ def _assert_safe_profile_subpath(
     if check_naming and not candidate.exists():
         from agentbrain.links import validate_longterm_filename
 
-        validate_longterm_filename(rel_path)
+        try:
+            validate_longterm_filename(rel_path, config=config)  # type: ignore[call-arg]
+        except TypeError:
+            validate_longterm_filename(rel_path)
     return candidate
 
 
@@ -323,6 +354,50 @@ def _normalize_str_list(raw: Any) -> list[str]:
 
 def _canonical_event_ref(ev: StoredEvent) -> str:
     return f"{ev.client}:{ev.session_id}:{ev.event_id}"
+
+
+def _is_autonomous_self_event(ev: StoredEvent) -> bool:
+    if isinstance(ev.meta, dict) and ev.meta.get("autonomous_opener") is True:
+        return True
+    return bool(_AUTO_SELF_EVENT_RE.match(str(ev.content or "")))
+
+
+def _resolve_optional_human_refs(
+    raw_refs: Any,
+    events: list[StoredEvent],
+) -> tuple[list[str], list[str], list[StoredEvent]]:
+    """为认知编译操作（COGNITION_OP_TYPES）做非阻塞溯源匹配：提取当前批次中真实存在的真人事件引用。"""
+    refs = _normalize_str_list(raw_refs)
+    if not refs or not events:
+        return refs, [], []
+
+    by_canonical: dict[str, StoredEvent] = {}
+    by_event_id: dict[str, list[StoredEvent]] = {}
+    for ev in events:
+        by_canonical[_canonical_event_ref(ev)] = ev
+        by_event_id.setdefault(ev.event_id, []).append(ev)
+
+    valid_human_refs: list[str] = []
+    matched: list[StoredEvent] = []
+    seen_canonical: set[str] = set()
+    for ref in refs:
+        low = ref.lower()
+        if any(low.startswith(p) for p in _CIRCULAR_PROVENANCE_PREFIXES):
+            continue
+        ev = by_canonical.get(ref)
+        if ev is None:
+            candidates = by_event_id.get(ref, [])
+            if len(candidates) == 1:
+                ev = candidates[0]
+        if ev is None:
+            continue
+        c_ref = _canonical_event_ref(ev)
+        if c_ref not in seen_canonical:
+            seen_canonical.add(c_ref)
+            matched.append(ev)
+            if (ev.countable or ev.event_kind == "human_turn") and not _is_autonomous_self_event(ev):
+                valid_human_refs.append(c_ref)
+    return refs, sorted(valid_human_refs), matched
 
 
 def _resolve_source_refs(
@@ -648,11 +723,12 @@ def _higher_evidence_level(existing: Any, incoming: str) -> str:
 
 @dataclass
 class _ManagedSection:
-    """受管块中的单个 ### 小节，含可选的稳定槽位键 section_key。"""
+    """受管块中的单个 ### 小节，含可选的稳定槽位键 section_key 与事实层级 fact_kind。"""
 
     heading: str
     body: str
     section_key: str | None = None
+    fact_kind: str | None = None
 
 
 def _normalize_section_key(raw: Any) -> str | None:
@@ -680,6 +756,9 @@ SECTION_KEY_ROOTS: frozenset[str] = frozenset(
         "桌面",
         "工作",
         "日常",
+        "创意",
+        "环境",
+        "设备",
         "状态",
         # 历史遗留，兼容存量笔记；新内容不要再用
         "记忆结构",
@@ -689,7 +768,6 @@ SECTION_KEY_ROOTS: frozenset[str] = frozenset(
         "声音",
         "远程接入",
         "桌面控制",
-        "Lily",
         "Hermes",
     }
 )
@@ -701,8 +779,9 @@ def _assert_section_key_root(
     *,
     note_type: str = "",
     scope: str = "global",
+    config: AppConfig | None = None,
 ) -> None:
-    """校验 section_key 顶层是否在受控词表内。
+    """校验 section_key 顶层是否在受控词表（或当前配置的人格名）内。
 
     只约束 `scope=global` 的长期笔记：项目页内的小节 key 归项目自己的域名
     （如 `galaxy.rock`），`state` 走固定槽位（`状态.现在` / `状态.这几天`），
@@ -715,6 +794,10 @@ def _assert_section_key_root(
     root = section_key.split(".", 1)[0].strip()
     if root in SECTION_KEY_ROOTS:
         return
+    if config is not None:
+        agent_name = str(resolve_impulse_persona(config).get("agent_name") or "").strip()
+        if agent_name and agent_name != "Assistant" and root.lower() == agent_name.lower():
+            return
     raise BatchValidationError(
         f"operation[{op_idx}] section_key 顶层大类 {root!r} 不在受控词表内；"
         f"可用：{sorted(SECTION_KEY_ROOTS)}。若确实开不出合适的大类，省略 section_key 与标题内的点号。"
@@ -835,23 +918,32 @@ def _parse_managed_sections(
     clean_sections: list[_ManagedSection] = []
     for h, lines in sections:
         sec_key: str | None = None
+        sec_fk: str | None = None
         body_lines: list[str] = []
-        checked_first = False
+        in_meta_head = True
         for ln in lines:
-            if not checked_first and not ln.strip():
+            stripped_ln = ln.strip()
+            if in_meta_head and not stripped_ln:
                 continue
-            if not checked_first:
-                checked_first = True
-                m_key = _SECTION_KEY_COMMENT_RE.match(ln.strip())
-                if m_key:
+            if in_meta_head:
+                m_key = _SECTION_KEY_COMMENT_RE.match(stripped_ln)
+                if m_key and sec_key is None:
                     sec_key = _normalize_section_key(m_key.group(1))
                     continue
+                m_fk = _FACT_KIND_COMMENT_RE.match(stripped_ln)
+                if m_fk and sec_fk is None:
+                    fk_val = m_fk.group(1).strip().lower()
+                    if fk_val in VALID_FACT_KINDS:
+                        sec_fk = fk_val
+                    continue
+                in_meta_head = False
             body_lines.append(ln)
         clean_sections.append(
             _ManagedSection(
                 heading=h,
                 body="\n".join(body_lines).strip(),
                 section_key=sec_key,
+                fact_kind=sec_fk,
             )
         )
     return preamble, clean_sections, link_lines
@@ -885,6 +977,19 @@ def _find_matching_section_index(
     return best_idx
 
 
+def _decorate_inferred_body(body: str, fact_kind: str) -> str:
+    clean = body.strip()
+    if fact_kind == "inferred":
+        if clean and not clean.startswith("[印象/待印证]"):
+            return f"{_INFERRED_SECTION_PREFIX}{clean}"
+        return clean
+    if clean.startswith(_INFERRED_SECTION_PREFIX):
+        return clean[len(_INFERRED_SECTION_PREFIX) :].lstrip()
+    if clean.startswith("[印象/待印证]"):
+        return clean[len("[印象/待印证]") :].lstrip()
+    return clean
+
+
 def _upsert_managed_section(
     sections: list[_ManagedSection],
     heading: str,
@@ -893,17 +998,27 @@ def _upsert_managed_section(
     section_key: str | None = None,
     today_str: str = "",
     record_deprecated: bool = True,
+    fact_kind: str = "observed",
 ) -> list[_ManagedSection]:
     """按三层规则匹配小节并就地替换；默认在旧正文变化时追加「> 已废止」行（STATE 槽位不追加）。"""
     clean_heading = heading.strip()
-    clean_body = body.strip()
+    eff_fk = fact_kind if fact_kind in VALID_FACT_KINDS else "observed"
+    clean_body = _decorate_inferred_body(body, eff_fk)
     clean_key = _normalize_section_key(section_key)
     eff_today = today_str or dt.date.today().isoformat()
+    stored_fk = "inferred" if eff_fk == "inferred" else None
 
     match_idx = _find_matching_section_index(sections, clean_heading, clean_key)
     updated = list(sections)
     if match_idx is None:
-        updated.append(_ManagedSection(heading=clean_heading, body=clean_body, section_key=clean_key))
+        updated.append(
+            _ManagedSection(
+                heading=clean_heading,
+                body=clean_body,
+                section_key=clean_key,
+                fact_kind=stored_fk,
+            )
+        )
         return updated
 
     old_sec = sections[match_idx]
@@ -928,6 +1043,7 @@ def _upsert_managed_section(
         heading=clean_heading,
         body=merged_body,
         section_key=resolved_key,
+        fact_kind=stored_fk,
     )
     return updated
 
@@ -1017,6 +1133,8 @@ def _render_managed_sections(
         header = f"### {sec.heading}"
         if sec.section_key:
             header = f"{header}\n<!-- section_key: {sec.section_key} -->"
+        if sec.fact_kind == "inferred":
+            header = f"{header}\n<!-- fact_kind: inferred -->"
         body_clean = sec.body.strip()
         parts.append(f"{header}\n\n{body_clean}" if body_clean else header)
     # 解析时「来源」行会随「关联」一起回来，这里按前缀把它们分回各自的小节
@@ -1115,6 +1233,7 @@ def _format_longterm_note_content(
     section_key: str | None = None,
     summary: str | None = None,
     record_deprecated: bool | None = None,
+    fact_kind: str = "observed",
 ) -> str:
     """生成或更新长期笔记：新建写正文+关联，已有文件在受管块内追加/替换 ### 小节并合并 frontmatter。"""
     excl = set(exclude_link_names or ())
@@ -1122,12 +1241,14 @@ def _format_longterm_note_content(
     links_in = list(candidate_links or [])
     clean_section_key = _normalize_section_key(section_key)
     clean_summary = _normalize_summary(summary)
+    eff_fk = fact_kind if fact_kind in VALID_FACT_KINDS else "observed"
 
     if existing_text is None:
+        decorated_content = _decorate_inferred_body(content, eff_fk)
         fm: dict[str, Any] = {
             "type": note_type,
             "title": title,
-            "summary": clean_summary or _derive_note_summary(content),
+            "summary": _decorate_inferred_body(clean_summary or _derive_note_summary(content), eff_fk),
             "proactive_owned": True,
             "created": today_str,
             "updated": today_str,
@@ -1136,6 +1257,8 @@ def _format_longterm_note_content(
             "status": "active",
             "evidence_level": evidence_level,
         }
+        if eff_fk == "inferred":
+            fm["fact_kind"] = "inferred"
         if fact_key:
             fm["fact_key"] = fact_key
         if keys:
@@ -1149,12 +1272,19 @@ def _format_longterm_note_content(
         if as_section or clean_section_key:
             managed_body = _render_managed_sections(
                 "",
-                [_ManagedSection(heading=title, body=content, section_key=clean_section_key)],
+                [
+                    _ManagedSection(
+                        heading=title,
+                        body=decorated_content,
+                        section_key=clean_section_key,
+                        fact_kind="inferred" if eff_fk == "inferred" else None,
+                    )
+                ],
                 link_lines,
                 source_lines,
             )
         else:
-            managed_body = _render_managed_sections(content, [], link_lines, source_lines)
+            managed_body = _render_managed_sections(decorated_content, [], link_lines, source_lines)
         header = f"{_dump_frontmatter(fm)}\n# {title}\n\n"
         return _merge_managed_block(None, default_header=header, managed_body=managed_body)
 
@@ -1167,6 +1297,8 @@ def _format_longterm_note_content(
     # 的摘要顶掉——实测每写一节就把页摘要换成那一节的内容，MEMORY_INDEX 里整页描述就丢了。
     # 单小节或零小节的笔记才允许随内容刷新。
     existing_section_count = len(re.findall(r"<!--\s*section_key:", existing_text))
+    if existing_section_count == 0 and fm.get("fact_kind") == "inferred" and eff_fk == "observed":
+        fm.pop("fact_kind", None)
     if clean_summary and (existing_section_count <= 1 or not str(fm.get("summary") or "").strip()):
         fm["summary"] = clean_summary
     elif not str(fm.get("summary") or "").strip():
@@ -1207,6 +1339,7 @@ def _format_longterm_note_content(
         section_key=clean_section_key,
         today_str=today_str,
         record_deprecated=eff_record_deprecated,
+        fact_kind=eff_fk,
     )
     link_lines = _merge_link_lines(existing_links, links_in, exclude_names=excl)
     source_lines = _format_source_lines(session_sources)
@@ -1429,6 +1562,7 @@ def _replace_diary_auto_entry(
     old_kind: str = "daily",
     new_kind: str = "daily",
     author: str = "",
+    occurred_hint: str = "",
 ) -> bool:
     """在日记文件中就地更新同一证据来源的自动条目（精确匹配旧正文，绝不误改其他条目）。"""
     if not target.exists():
@@ -1438,13 +1572,15 @@ def _replace_diary_auto_entry(
     if not clean_new:
         return False
     clean_author = normalize_diary_author(author)
+    clean_occ = " ".join(str(occurred_hint or "").replace(")", "").replace("(", "").split()).strip()
+    occ_tag = f" (事发: {clean_occ})" if clean_occ else ""
     lines = target.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
     for idx, line in enumerate(lines):
         m = _DIARY_LINE_RE.match(line.strip())
         if m and " ".join(m.group(1).split()) == norm_old:
             time_str = now_dt.strftime("%H:%M:%S")
             kind_tag = " [wander]" if new_kind == "wander" else ""
-            lines[idx] = f"- [{time_str}] ({clean_author}){kind_tag} {clean_new}\n"
+            lines[idx] = f"- [{time_str}]{occ_tag} ({clean_author}){kind_tag} {clean_new}\n"
             atomic_write_text(target, "".join(lines))
             return True
     return False
@@ -1528,35 +1664,84 @@ def _derive_dedupe_key(op: dict[str, Any]) -> str:
         st = str(op.get("status") or "").strip().lower()
         sm = sha256_text(str(op.get("summary") or "").strip())[:16]
         return f"handoff:{tk}:{st}:{sm}"
+    if op_type in COGNITION_OP_TYPES:
+        core = {k: v for k, v in op.items() if not str(k).startswith("_")}
+        return f"cog:{op_type}:{sha256_text(json.dumps(core, sort_keys=True, ensure_ascii=False))[:20]}"
     return sha256_text(json.dumps(op, sort_keys=True, ensure_ascii=False))[:24]
 
 
-_THIRD_PERSON_SELF_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)lily[^。！？\n]{0,20}她"),
-    re.compile(r"(?i)她[^。！？\n]{0,12}lily"),
-    re.compile(
-        r"她(?:可回|能说|主动开口|写日记|沉默|连出|自己说|的状态|的小屋|的房间|的记忆|的日记|的念头|的日常|的灵魂)"
-    ),
-    re.compile(r"(?:把|让|控制|锁住|关掉|唤醒|提醒)她(?:自己|开口|说话|沉默|锁在|写|读|发|停)"),
+_SELF_ACTION_SUFFIX = (
+    r"(?:可回|能说|主动开口|写日记|沉默|连出|自己说|自己想|的状态|的小屋|的房间|的记忆|的日记|的念头|的日常|的灵魂)"
 )
+_SELF_OBJECT_PREFIX = r"(?:把|让|控制|锁住|关掉|唤醒|提醒)"
+_SELF_OBJECT_SUFFIX = r"(?:自己|开口|说话|沉默|锁在|写|读|发|停)"
 
 
-def _find_third_person_self_reference(text: str) -> str | None:
-    """检测文本中明显把 Lily 本人写成第三人称「她」的高置信度片段。"""
-    if not text or "她" not in text:
+def _compile_third_person_self_patterns(
+    forbidden_pronouns: tuple[str, ...],
+    agent_name: str = "",
+) -> list[re.Pattern[str]]:
+    patterns: list[re.Pattern[str]] = []
+    clean_name = str(agent_name or "").strip()
+    has_custom_name = bool(clean_name and clean_name.lower() != "assistant")
+    for raw_p in forbidden_pronouns:
+        pron = str(raw_p or "").strip()
+        if not pron:
+            continue
+        esc_p = re.escape(pron)
+        if has_custom_name:
+            esc_n = re.escape(clean_name)
+            patterns.append(re.compile(rf"(?i){esc_n}[^。！？\n]{{0,20}}{esc_p}"))
+            patterns.append(re.compile(rf"(?i){esc_p}[^。！？\n]{{0,12}}{esc_n}"))
+        patterns.append(re.compile(rf"{esc_p}{_SELF_ACTION_SUFFIX}"))
+        patterns.append(re.compile(rf"{_SELF_OBJECT_PREFIX}{esc_p}{_SELF_OBJECT_SUFFIX}"))
+    return patterns
+
+
+def _find_third_person_self_reference(
+    text: str,
+    *,
+    config: AppConfig | None = None,
+) -> str | None:
+    """检测文本中明显把当前人格主体写成禁用第三人称代词的高置信度片段（不误杀第三方人物）。"""
+    if not text:
         return None
-    for pat in _THIRD_PERSON_SELF_PATTERNS:
+    if config is not None:
+        p_info = resolve_impulse_persona(config)
+        if not p_info["enabled"]:
+            return None
+        forbidden = tuple(p_info["forbidden_self_pronouns"])
+        agent_name = str(p_info["agent_name"] or "")
+    else:
+        forbidden = ("她",)
+        agent_name = ""
+
+    if not forbidden or not any(p in text for p in forbidden):
+        return None
+
+    for pat in _compile_third_person_self_patterns(forbidden, agent_name=agent_name):
         m = pat.search(text)
         if m:
             return m.group(0)
     return None
 
 
-def _assert_first_person_perspective(idx: int, op_type: str, text: str) -> None:
-    hit = _find_third_person_self_reference(text)
+def _assert_first_person_perspective(
+    idx: int,
+    op_type: str,
+    text: str,
+    *,
+    config: AppConfig | None = None,
+) -> None:
+    hit = _find_third_person_self_reference(text, config=config)
     if hit:
+        p_info = resolve_impulse_persona(config)
+        pron_label = "/".join(p_info["forbidden_self_pronouns"]) or "她"
+        self_pron = p_info["self_pronoun"] or "我"
+        agent_name = p_info["agent_name"] or "自身"
         raise BatchValidationError(
-            f"operation[{idx}] {op_type} 禁止用第三人称「她」指代 Lily 本人（命中 {hit!r}），请改用第一人称「我」"
+            f"operation[{idx}] {op_type} 禁止用第三人称「{pron_label}」指代 {agent_name} 本人"
+            f"（命中 {hit!r}），请改用第一人称「{self_pron}」"
         )
 
 
@@ -1638,8 +1823,9 @@ def validate_and_apply_batch(
     if outcome not in ("no_change", "operations"):
         raise BatchValidationError(f"非法 outcome: {outcome!r}")
     ops = raw_output.get("operations")
+    extra_cog_ops = raw_output.get("cognition_ops")
     if outcome == "no_change":
-        if ops not in (None, []):
+        if ops not in (None, []) or extra_cog_ops not in (None, []):
             raise BatchValidationError("outcome=no_change 时 operations 必须为空")
         return ApplySummary(
             outcome="no_change",
@@ -1649,8 +1835,14 @@ def validate_and_apply_batch(
             operations=[],
         )
 
+    if ops is None and isinstance(extra_cog_ops, list):
+        ops = []
     if not isinstance(ops, list):
         raise BatchValidationError("operations 必须为列表")
+    if extra_cog_ops is not None:
+        if not isinstance(extra_cog_ops, list):
+            raise BatchValidationError("cognition_ops 必须为列表")
+        ops = [*ops, *extra_cog_ops]
     if len(ops) > MAX_BATCH_OPS:
         raise BatchValidationError(f"operations 数量超限 ({len(ops)} > {MAX_BATCH_OPS})")
     if len(ops) == 0:
@@ -1664,6 +1856,10 @@ def validate_and_apply_batch(
 
     eff_clock = clock or SystemClock()
     today_str = eff_clock.to_local(eff_clock.now_utc()).strftime("%Y-%m-%d")
+    p_info = resolve_impulse_persona(config)
+    persona_agent_lower = str(p_info.get("agent_name") or "").strip().lower()
+    mem_persona = getattr(config.memory, "persona", None)
+    cognition_filename = str(getattr(mem_persona, "cognition_file", "COGNITION.md") or "COGNITION.md").strip() or "COGNITION.md"
     validated_ops: list[dict[str, Any]] = []
     pre_lock_checks: list[tuple[Path, str, str | None]] = []
     diary_slot_counts: dict[tuple[str, str, str, str], int] = {}
@@ -1687,38 +1883,91 @@ def validate_and_apply_batch(
                 raise BatchValidationError(f"operation[{idx}] {exc}") from exc
             op["kind"] = diary_kind
 
-        allow_empty_refs = (
-            job.job_type in ("nightly", "nightly_diary")
-            and (
-                (op_type == "diary_append" and (not events or diary_kind == "wander"))
+        # 防自我强化溯源硬防火墙：先解析 longterm_upsert 的 fact_kind，拦截以自身日记/状态/漫游冒充客观事实来源
+        fact_kind = "observed"
+        if op_type == "longterm_upsert":
+            raw_fk = str(op.get("fact_kind") or "observed").strip().lower() or "observed"
+            if raw_fk not in VALID_FACT_KINDS:
+                raise BatchValidationError(
+                    f"operation[{idx}] 非法 fact_kind: {op.get('fact_kind')!r}（仅支持 'observed' | 'inferred'）"
+                )
+            fact_kind = raw_fk
+            op["fact_kind"] = fact_kind
+            lt_note_type = str(op.get("note_type") or "").strip().lower()
+            if lt_note_type in ("fact", "decision") and (fact_kind == "observed" or lt_note_type == "decision"):
+                raw_check_refs = _normalize_str_list(op.get("source_refs"))
+                if not raw_check_refs:
+                    raise BatchValidationError(
+                        f"operation[{idx}] observed {lt_note_type} 必须提供非空真人/工具事件 source_refs"
+                    )
+                for r_item in raw_check_refs:
+                    r_low = r_item.lower()
+                    if any(r_low.startswith(pref) for pref in _CIRCULAR_PROVENANCE_PREFIXES):
+                        raise BatchValidationError(
+                            f"operation[{idx}] observed {lt_note_type} 禁止引用自身日记/状态/漫游循环强化: {r_item!r}"
+                        )
+
+        if op_type in COGNITION_OP_TYPES:
+            source_refs, valid_human_refs, matched_events = _resolve_optional_human_refs(
+                op.get("source_refs"),
+                events,
+            )
+            op["source_refs"] = source_refs
+            op["_canonical_source_refs"] = valid_human_refs
+            op["_valid_human_refs"] = valid_human_refs
+            op["_matched_events"] = matched_events
+        else:
+            allow_empty_refs = (
+                (
+                    job.job_type in ("nightly", "nightly_diary")
+                    and (
+                        (op_type == "diary_append" and (not events or diary_kind == "wander"))
+                        or (
+                            op_type == "longterm_upsert"
+                            and str(op.get("note_type") or "").strip().lower() == "state"
+                            and not events
+                        )
+                    )
+                )
                 or (
                     op_type == "longterm_upsert"
-                    and str(op.get("note_type") or "").strip().lower() == "state"
-                    and not events
+                    and fact_kind == "inferred"
+                    and str(op.get("note_type") or "").strip().lower() == "fact"
                 )
             )
-        )
-        if allow_empty_refs:
-            raw_refs = _normalize_str_list(op.get("source_refs"))
-            if raw_refs:
+            if allow_empty_refs:
+                raw_refs = [
+                    r
+                    for r in _normalize_str_list(op.get("source_refs"))
+                    if not any(r.lower().startswith(pref) for pref in _CIRCULAR_PROVENANCE_PREFIXES)
+                ]
+                if raw_refs:
+                    source_refs, canonical_refs, matched_events = _resolve_source_refs(
+                        raw_refs,
+                        events,
+                        idx,
+                        op_type,
+                    )
+                else:
+                    source_refs, canonical_refs, matched_events = [], [], []
+            else:
                 source_refs, canonical_refs, matched_events = _resolve_source_refs(
-                    raw_refs,
+                    op.get("source_refs"),
                     events,
                     idx,
                     op_type,
                 )
-            else:
-                source_refs, canonical_refs, matched_events = [], [], []
-        else:
-            source_refs, canonical_refs, matched_events = _resolve_source_refs(
-                op.get("source_refs"),
-                events,
-                idx,
-                op_type,
-            )
-        op["source_refs"] = source_refs
-        op["_canonical_source_refs"] = canonical_refs
-        op["_matched_events"] = matched_events
+            op["source_refs"] = source_refs
+            op["_canonical_source_refs"] = canonical_refs
+            op["_matched_events"] = matched_events
+
+        if op_type == "longterm_upsert":
+            lt_nt = str(op.get("note_type") or "").strip().lower()
+            if lt_nt in ("fact", "decision") and (fact_kind == "observed" or lt_nt == "decision"):
+                if not matched_events or all(_is_autonomous_self_event(ev) for ev in matched_events):
+                    raise BatchValidationError(
+                        f"operation[{idx}] observed {lt_nt} 必须关联至少一条真实用户输入或外部工具事件（禁止仅引用自主开口）"
+                    )
 
         if "target_path" in op and op["target_path"]:
             _assert_safe_profile_subpath(config, str(op["target_path"]))
@@ -1736,19 +1985,34 @@ def validate_and_apply_batch(
                     f"operation[{idx}] longterm_upsert 超出字符上限 ({len(content)} > {MAX_LONGTERM_CHARS})"
                 )
             sec_key_raw = str(op.get("section_key") or "")
+            self_title_keywords = ["自主开口", "自主行动", "人格", "状态"]
+            if persona_agent_lower and persona_agent_lower != "assistant":
+                self_title_keywords.append(persona_agent_lower)
             if (
                 note_type == "state"
-                or any(k in title.lower() for k in ("lily", "自主开口", "自主行动", "人格", "状态"))
+                or any(k in title.lower() for k in self_title_keywords)
                 or sec_key_raw.startswith(("人格.", "自主行动.", "状态."))
+                or (persona_agent_lower and sec_key_raw.lower().startswith(f"{persona_agent_lower}."))
             ):
-                _assert_first_person_perspective(idx, "longterm_upsert", f"{title}\n{content}")
+                _assert_first_person_perspective(
+                    idx,
+                    "longterm_upsert",
+                    f"{title}\n{content}",
+                    config=config,
+                )
             scope = str(op.get("scope") or "global").strip().lower()
             if scope not in ("global", "project"):
                 raise BatchValidationError(f"operation[{idx}] 非法 scope: {scope!r}")
             op["scope"] = scope
             op["links"] = _normalize_str_list(op.get("links"))
             op["section_key"] = _normalize_section_key(op.get("section_key"))
-            _assert_section_key_root(idx, op["section_key"], note_type=note_type, scope=scope)
+            _assert_section_key_root(
+                idx,
+                op["section_key"],
+                note_type=note_type,
+                scope=scope,
+                config=config,
+            )
             op["summary"] = _normalize_summary(op.get("summary"))
             fact_key = str(op.get("fact_key") or "").strip() or None
             merge_into = str(op.get("merge_into") or "").strip() or None
@@ -1828,10 +2092,10 @@ def validate_and_apply_batch(
                     op["_resolved_rel"] = rel
                     op["_resolved_target"] = target
                 elif note_type == "entity":
-                    # Entities 是白名单目录（Lily.md / STATE.md）：entity 页只允许就地更新已有页面，
-                    # 新建必须由用户明确要求后人工创建。实测夜间复盘会把「winui 工具链」当 entity 建页。
+                    # Entities 是受管白名单目录：entity 页只允许就地更新已有页面，
+                    # 新建必须由用户明确要求后人工创建。实测夜间复盘会把工具链当 entity 建页。
                     raise BatchValidationError(
-                        f"operation[{idx}] entity 页不允许新建（Entities 下只有既有页面）；"
+                        f"operation[{idx}] entity 页不允许新建（Entities 下只有既有白名单页面）；"
                         f"工具、方案、方法请用 fact 小节或 decision"
                     )
                 elif note_type in _SEQ_PREFIX_BY_TYPE:
@@ -1911,7 +2175,7 @@ def validate_and_apply_batch(
                 raise BatchValidationError(
                     f"operation[{idx}] hot_update 超出字符上限 ({len(content)} > {config.memory.hot_max_chars})"
                 )
-            _assert_first_person_perspective(idx, "hot_update", content)
+            _assert_first_person_perspective(idx, "hot_update", content, config=config)
             rel = "10_Working/HOT.md"
             target = _assert_safe_profile_subpath(config, rel)
             expected_hash = str(op.get("expected_hash") or "").strip()
@@ -1950,11 +2214,14 @@ def validate_and_apply_batch(
         elif op_type == "diary_append":
             ledger = str(op.get("ledger") or "").strip().lower()
             content = strip_wander_prefix(str(op.get("content") or ""))
+            occurred_hint = " ".join(
+                str(op.get("occurred_hint") or "").replace(")", "").replace("(", "").split()
+            ).strip()[:40]
             if ledger not in ("public", "private"):
                 raise BatchValidationError(f"operation[{idx}] 非法 diary ledger: {ledger!r}")
             if not content:
                 raise BatchValidationError(f"operation[{idx}] diary_append 缺少 content")
-            _assert_first_person_perspective(idx, "diary_append", content)
+            _assert_first_person_perspective(idx, "diary_append", content, config=config)
             if len(content) > MAX_DIARY_CHARS:
                 raise BatchValidationError(
                     f"operation[{idx}] diary_append 超出字符上限 ({len(content)} > {MAX_DIARY_CHARS})"
@@ -1967,6 +2234,7 @@ def validate_and_apply_batch(
             _assert_no_symlink_escape(config, rel)
             op["ledger"] = ledger
             op["content"] = content
+            op["occurred_hint"] = occurred_hint
             op["_resolved_dt"] = target_dt
             op["_resolved_date"] = date_str
             op["_resolved_rel"] = rel
@@ -2007,6 +2275,25 @@ def validate_and_apply_batch(
             op["_resolved_date"] = _resolve_box_date(op, eff_clock)
             op["_resolved_rel"] = BOX_REL
 
+        elif op_type in COGNITION_OP_TYPES:
+            cog_rel = f"20_LongTerm/Entities/{cognition_filename}"
+            _assert_no_symlink_escape(config, cog_rel)
+            cog_texts = [
+                str(op.get(fld) or "")
+                for fld in ("title", "body", "content", "stance", "trap", "pivot", "side_a", "side_b", "statement")
+                if op.get(fld)
+            ]
+            for child in (op.get("children") or []):
+                if isinstance(child, dict):
+                    cog_texts.extend(
+                        str(child.get(fld) or "")
+                        for fld in ("title", "body", "content", "stance", "trap", "pivot")
+                        if child.get(fld)
+                    )
+            if cog_texts:
+                _assert_first_person_perspective(idx, op_type, "\n".join(cog_texts), config=config)
+            op["_resolved_rel"] = cog_rel
+
         dedupe_key = _derive_dedupe_key(op)
         op_id = str(op.get("op_id") or "").strip() or _derive_op_id(job, segment_index, op_type, dedupe_key)
         op["_op_id"] = op_id
@@ -2039,8 +2326,9 @@ def validate_and_apply_batch(
     touched_project = False
     op_records: list[dict[str, Any]] = []
     post_write_hashes: dict[str, str] = {}
-    # 写入改动登记：rel -> (写入前正文, 写入后正文)，收尾时据此刷新小节引用戳
+    # 写入改动登记：rel -> (写入前正文, 写入后正文)，收尾时据此刷新小节引用戳与纠错级联失效
     written_pages: dict[str, tuple[str, str]] = {}
+    retraction_events: list[tuple[str, str, str]] = []
 
     with lock:
         # 写入前在 broker 写锁下复检租约权威性与所有目标文件哈希
@@ -2080,6 +2368,7 @@ def validate_and_apply_batch(
 
                 if op_type == "diary_append":
                     op_kind = str(op.get("kind") or "daily")
+                    op_occ_hint = str(op.get("occurred_hint") or "").strip()
                     diary_target = _assert_no_symlink_escape(config, rel)
                     if rel not in diary_used_times:
                         diary_used_times[rel] = _existing_diary_timestamps(diary_target)
@@ -2088,7 +2377,12 @@ def validate_and_apply_batch(
                     if journal is not None:
                         prev_content = str(journal.get("content") or "")
                         prev_kind = str(journal.get("kind") or "daily")
-                        if " ".join(strip_wander_prefix(prev_content).split()) == norm_new and prev_kind == op_kind:
+                        prev_occ = str(journal.get("occurred_hint") or "").strip()
+                        if (
+                            " ".join(strip_wander_prefix(prev_content).split()) == norm_new
+                            and prev_kind == op_kind
+                            and prev_occ == op_occ_hint
+                        ):
                             store.record_applied_op(
                                 op_id=op_id,
                                 job_id=job.job_id,
@@ -2112,6 +2406,7 @@ def validate_and_apply_batch(
                             old_kind=prev_kind,
                             new_kind=op_kind,
                             author=eff_author,
+                            occurred_hint=op_occ_hint,
                         ):
                             store.set_adapter_cursor(
                                 "diary_journal",
@@ -2121,6 +2416,7 @@ def validate_and_apply_batch(
                                     "target_date": op["_resolved_date"],
                                     "content": op["content"],
                                     "kind": op_kind,
+                                    "occurred_hint": op_occ_hint,
                                     "op_id": op_id,
                                 },
                             )
@@ -2155,6 +2451,7 @@ def validate_and_apply_batch(
                                 "target_date": op["_resolved_date"],
                                 "content": op["content"],
                                 "kind": op_kind,
+                                "occurred_hint": op_occ_hint,
                                 "op_id": op_id,
                             },
                         )
@@ -2174,15 +2471,21 @@ def validate_and_apply_batch(
 
                     eff_dt = _allocate_unique_diary_dt(op["_resolved_dt"], diary_used_times[rel])
                     eff_author = _resolve_diary_author(job, op.get("_matched_events") or [])
-                    diary_res = append_diary(
-                        config,
-                        ledger=op["ledger"],
-                        content=op["content"],
-                        author=eff_author,
-                        kind=op_kind,
-                        can_casual=False,
-                        now=eff_dt,
-                    )
+                    diary_kwargs: dict[str, Any] = {
+                        "ledger": op["ledger"],
+                        "content": op["content"],
+                        "author": eff_author,
+                        "kind": op_kind,
+                        "can_casual": False,
+                        "now": eff_dt,
+                    }
+                    if op_occ_hint:
+                        diary_kwargs["occurred_hint"] = op_occ_hint
+                    try:
+                        diary_res = append_diary(config, **diary_kwargs)
+                    except TypeError:
+                        diary_kwargs.pop("occurred_hint", None)
+                        diary_res = append_diary(config, **diary_kwargs)
                     if diary_res.get("skipped_duplicate"):
                         skipped_dedupe += 1
                         op_records.append(
@@ -2204,6 +2507,7 @@ def validate_and_apply_batch(
                             "target_date": op["_resolved_date"],
                             "content": op["content"],
                             "kind": op_kind,
+                            "occurred_hint": op_occ_hint,
                             "op_id": op_id,
                         },
                     )
@@ -2320,6 +2624,7 @@ def validate_and_apply_batch(
                                 as_section=True,
                                 section_key=op.get("section_key"),
                                 summary=op.get("summary"),
+                                fact_kind=str(op.get("fact_kind") or "observed"),
                             )
                         touched_project = True
                     else:
@@ -2420,12 +2725,32 @@ def validate_and_apply_batch(
                             section_key=op.get("section_key"),
                             summary=op.get("summary"),
                             record_deprecated=not is_state_target,
+                            fact_kind=str(op.get("fact_kind") or "observed"),
                         )
 
                     if existing is not None and existing == rendered:
                         skipped_dedupe += 1
                         op_records.append({"op_id": op_id, "op_type": op_type, "status": "skipped_no_change"})
                         continue
+                    if existing is not None:
+                        managed_old_blk = _extract_managed_block(existing)
+                        managed_new_blk = _extract_managed_block(rendered)
+                        old_pre, old_secs, _ = _parse_managed_sections(managed_old_blk)
+                        new_pre, _new_secs, _ = _parse_managed_sections(managed_new_blk)
+                        matched_old_idx = _find_matching_section_index(old_secs, title, op.get("section_key"))
+                        if matched_old_idx is not None:
+                            old_sec_obj = old_secs[matched_old_idx]
+                            old_active_txt, _ = _split_section_body_and_deprecated(old_sec_obj.body)
+                            if old_active_txt and " ".join(old_active_txt.split()) != " ".join(content.split()):
+                                retraction_events.append(
+                                    (
+                                        rel.replace("\\", "/"),
+                                        str(op.get("section_key") or old_sec_obj.section_key or ""),
+                                        old_active_txt,
+                                    )
+                                )
+                        elif old_pre and " ".join(old_pre.split()) != " ".join(new_pre.split()):
+                            retraction_events.append((rel.replace("\\", "/"), "", old_pre))
                     # 日常轨迹暗渠（LifeLog）：仅监听 STATE.md 流动槽位（不含「现在」与 FACT 事实页），
                     # 只把真正被删改且日记里未提过的句子沉入 30_Diary/LifeLog/YYYY/MM.md
                     if existing is not None and scope != "project":
@@ -2574,12 +2899,53 @@ def validate_and_apply_batch(
                         skipped_dedupe += 1
                         op_records.append({"op_id": op_id, "op_type": op_type, "status": "skipped_no_change"})
                         continue
+                    if existing is not None and existing_managed:
+                        old_proj_pre, _, _ = _parse_managed_sections(existing_managed)
+                        old_proj_clean = "\n".join(
+                            ln for ln in old_proj_pre.splitlines() if not _PROJECT_EV_LINE_RE.match(ln)
+                        ).strip()
+                        new_proj_clean = str(op.get("_raw_managed_content") or "").strip()
+                        if old_proj_clean and " ".join(old_proj_clean.split()) != " ".join(new_proj_clean.split()):
+                            retraction_events.append((rel.replace("\\", "/"), "", old_proj_clean))
                     target.parent.mkdir(parents=True, exist_ok=True)
                     atomic_write_text(target, merged)
                     post_write_hashes[rel] = sha256_text(merged)
                     written_pages[rel] = (existing or "", merged)
                     touched_non_diary = True
                     touched_project = True
+
+                elif op_type in COGNITION_OP_TYPES:
+                    try:
+                        from agentbrain import cognition as _cognition_mod
+                    except ImportError:
+                        skipped_dedupe += 1
+                        op_records.append({"op_id": op_id, "op_type": op_type, "status": "skipped_no_cognition"})
+                        continue
+                    clean_cog_op = {k: v for k, v in op.items() if not str(k).startswith("_")}
+                    valid_human_refs = list(op.get("_valid_human_refs") or [])
+                    cog_target = config.profile_dir / rel
+                    cog_before = cog_target.read_text(encoding="utf-8") if cog_target.is_file() else ""
+                    apply_cog_fn = getattr(_cognition_mod, "apply_cognition_operations", None)
+                    if not callable(apply_cog_fn):
+                        skipped_dedupe += 1
+                        op_records.append({"op_id": op_id, "op_type": op_type, "status": "skipped_no_cognition"})
+                        continue
+                    cog_kwargs: dict[str, Any] = {"has_human_source": bool(valid_human_refs)}
+                    try:
+                        if "now_utc" in inspect.signature(apply_cog_fn).parameters:
+                            cog_kwargs["now_utc"] = eff_clock.now_utc()
+                    except (TypeError, ValueError):
+                        cog_kwargs["now_utc"] = eff_clock.now_utc()
+                    cog_applied = int(apply_cog_fn(config, [clean_cog_op], **cog_kwargs) or 0)
+                    if cog_applied <= 0:
+                        skipped_dedupe += 1
+                        op_records.append({"op_id": op_id, "op_type": op_type, "status": "skipped_no_change"})
+                        continue
+                    if cog_target.is_file():
+                        cog_after = cog_target.read_text(encoding="utf-8")
+                        post_write_hashes[rel] = sha256_text(cog_after)
+                        written_pages[rel] = (cog_before, cog_after)
+                    touched_non_diary = True
 
                 elif op_type == "hot_update":
                     target = op["_resolved_target"]
@@ -2673,6 +3039,33 @@ def validate_and_apply_batch(
                 )
                 raise OSError(msg) from exc
             raise
+
+    if retraction_events:
+        now_ret_utc = eff_clock.now_utc()
+        for ret_rel, ret_sec, ret_old in retraction_events:
+            try:
+                invalidate_impulses_by_retraction(
+                    config,
+                    note_path=ret_rel,
+                    section_key=ret_sec,
+                    old_text=ret_old,
+                    now_utc=now_ret_utc,
+                )
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("impulse retraction invalidation skipped/failed", exc_info=True)
+            try:
+                from agentbrain import cognition as _cog_ret
+
+                notify_fn = getattr(_cog_ret, "notify_retraction", None)
+                if callable(notify_fn):
+                    notify_fn(
+                        config,
+                        note_path=ret_rel,
+                        section_key=ret_sec,
+                        old_text=ret_old,
+                    )
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("cognition.notify_retraction skipped/failed", exc_info=True)
 
     if applied_count > 0:
         try:

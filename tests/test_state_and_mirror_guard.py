@@ -258,7 +258,7 @@ def test_handwritten_write_still_creates_new_file(isolated_env: AppConfig) -> No
     assert (facts_dir / "手写新建测试.md").exists()
 
 
-def test_prompt_assets_cover_fact_pages_and_state_slots() -> None:
+def test_prompt_assets_cover_fact_pages_and_state_slots(tmp_path: Path) -> None:
     """提示词覆盖三本大类 FACT 页（按页标题寻址，不绑文件名）、可扩充新页、四类 note_type、状态槽位且不含 no_change。"""
     sys_text = load_prompt("review_system")
     # 用页标题寻址：vault 里的文件名带序号，序号会变（用户手改过 15/16/17 → 01/02/03），
@@ -272,6 +272,7 @@ def test_prompt_assets_cover_fact_pages_and_state_slots() -> None:
     for nt in ('"fact"', '"decision"', '"entity"', '"state"'):
         assert nt in sys_text
 
+    lily_cfg = _make_cfg(tmp_path)
     for name in (
         "review_nightly_addendum",
         "review_nightly_diary",
@@ -281,7 +282,8 @@ def test_prompt_assets_cover_fact_pages_and_state_slots() -> None:
     ):
         text = load_prompt(name)
         first_line = text.splitlines()[0]
-        assert first_line.startswith("你是 Lily 本人"), f"{name} 首句缺少身份声明"
+        assert first_line.startswith("你是 Assistant 本人"), f"{name} 默认首句缺少中性身份声明"
+        assert load_prompt(name, config=lily_cfg).splitlines()[0].startswith("你是 Lily 本人")
         if name in ("review_nightly_addendum", "review_nightly_diary", "review_nightly_idle"):
             assert "状态.现在" in text and "状态.这几天" in text, f"{name} 缺少 state 槽位提醒"
         else:

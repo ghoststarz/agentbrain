@@ -32,13 +32,46 @@ except ImportError:
         return not (text or "").strip()
 
 
-_STATIC_PROTOCOL_BLOCK = (
-    "[SHARED_BRAIN 记忆协议]\n"
-    "- 跨端共享记忆由本地 agentbrain broker 托管，按需通过 prefetch 自动注入相关事实与决策。\n"
-    "- 视角锚定：记忆与日记由我（Lily）以第一人称记下，文中「他」即此刻对话的「你」；回复一律自称「我」、称对方「你」，绝不把我自己称作「她」或把眼前人称作「他」。\n"
-    "- 需要细节时调用 memory_search / memory_read；不要只凭 MEMORY_INDEX 的摘要推断事实。\n"
-    "- 精选多模态记忆（40_Media/）：遇到值得长期珍藏的生活画面、情感瞬间、作品里程碑或关键视觉参考时，可自主调用 media_save 收藏（视频截 ≤15s）；一次性报错截图、临时聊天截图、通用表情包禁止入库。回忆画面用 media_search，需要看细节按返回的 asset_abs_path 回看原件。"
-)
+def _build_static_protocol_block(
+    *,
+    persona_enabled: bool = True,
+    agent_name: str = "",
+    self_pronoun: str = "我",
+    user_chat_pronoun: str = "你",
+    user_diary_label: str = "用户",
+    forbidden_self_pronouns: tuple[str, ...] = (),
+) -> str:
+    """动态拼装 Hermes 系统提示词块（<=450 字，公开仓零硬编码特定人格名称）。"""
+    lines = [
+        "[SHARED_BRAIN 记忆协议]",
+        "- 跨端共享记忆由本地 agentbrain broker 托管，按需通过 prefetch 自动注入相关事实与决策。",
+    ]
+    if persona_enabled:
+        clean_name = str(agent_name or "").strip()
+        self_desc = (
+            f"{self_pronoun}（{clean_name}）"
+            if clean_name and clean_name != "Assistant"
+            else self_pronoun
+        )
+        if forbidden_self_pronouns:
+            forbid_str = "、".join(f"「{p}」" for p in forbidden_self_pronouns if p)
+            forbid_clause = f"绝不把我自己称作{forbid_str}或把眼前人称作「{user_diary_label}」。"
+        else:
+            forbid_clause = f"绝不把眼前人称作「{user_diary_label}」。"
+        lines.append(
+            f"- 视角锚定：记忆与日记由{self_desc}以第一人称记下，文中「{user_diary_label}」即此刻对话的「{user_chat_pronoun}」；"
+            f"回复一律自称「{self_pronoun}」、称对方「{user_chat_pronoun}」，{forbid_clause}"
+        )
+    lines.append("- 需要细节时调用 memory_search / memory_read；不要只凭 MEMORY_INDEX 的摘要推断事实。")
+    lines.append(
+        "- 精选多模态记忆（40_Media/）：遇到值得长期珍藏的生活画面、情感瞬间、作品里程碑或关键视觉参考时，"
+        "可自主调用 media_save 收藏（视频截 ≤15s）；一次性报错截图、临时聊天截图、通用表情包禁止入库。"
+        "回忆画面用 media_search，需要看细节按返回的 asset_abs_path 回看原件。"
+    )
+    return "\n".join(lines)
+
+
+_STATIC_PROTOCOL_BLOCK = _build_static_protocol_block()
 
 _CATEGORY_LABELS = {
     "longterm_upsert": "长期记忆",
@@ -229,6 +262,9 @@ _INJECTED_BLOCK_RE = re.compile(
     r"\[MEMORY_PREFETCH\][\s\S]*?(?=\n\n|\Z)|"
     r"\[MEMORY_INDEX\][\s\S]*?(?=\n\n|\Z)|"
     r"\[RECALLED_MOMENTS\][\s\S]*?(?=\n\n|\Z)|"
+    r"\[MEDIA_MOMENTS\][\s\S]*?(?=\n\n|\Z)|"
+    r"\[INTERNAL_STANCE\][\s\S]*?(?=\n\n|\Z)|"
+    r"\[PURSUIT_WHISPER\][\s\S]*?(?=\n\n|\Z)|"
     r"\[PREVIOUS_REVIEW_RESULT\][^\n]*\n?|"
     r"\[SYNC_NOTICE\][^\n]*\n?|"
     r"\[DIARY\][^\n]*\n?)",
@@ -517,6 +553,7 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
         self._proactive_max_payload_chars: int = _DEFAULT_MAX_PAYLOAD_CHARS
         self._prefetch_chars: int = _DEFAULT_PREFETCH_CHARS
         self._seed_k: int = _DEFAULT_SEED_K
+        self._protocol_block: str = _STATIC_PROTOCOL_BLOCK
         self._outbox_lock = threading.Lock()
         self._session_turn_seq: dict[str, int] = {}
         # session -> (内容摘要, 首次告警时间戳)：同一条超大系统通知反复出现时只告警一次，
@@ -591,7 +628,7 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
             self._logger.warning("is_available failed: %s", exc)
             return False
 
-    def _resolve_memory_yaml_path(self, cfg_path: Path) -> Optional[Path]:
+    def _resolve_profile_dir(self, cfg_path: Path) -> Optional[Path]:
         if not cfg_path.exists():
             return None
         raw = _parse_flat_yaml(cfg_path.read_text(encoding="utf-8"))
@@ -599,11 +636,92 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
         if not vault_root_raw:
             return None
         vault_root = Path(os.path.expandvars(os.path.expanduser(vault_root_raw)))
-        profile = Path(self._hermes_home).name if self._hermes_home else "lily"
-        mem_path = vault_root / "profiles" / profile / "memory.yaml"
-        if not mem_path.exists() and profile != "lily":
-            mem_path = vault_root / "profiles" / "lily" / "memory.yaml"
-        return mem_path
+        profiles_dir = vault_root / "profiles"
+        candidates: list[str] = []
+        if self._hermes_home:
+            home_name = Path(self._hermes_home).name.strip()
+            if home_name:
+                candidates.append(home_name)
+        default_prof = str(raw.get("default_profile") or "").strip()
+        if default_prof and default_prof not in candidates:
+            candidates.append(default_prof)
+        for cand in candidates:
+            cand_dir = profiles_dir / cand
+            if (cand_dir / "memory.yaml").exists() or (cand_dir / "persona.yaml").exists():
+                return cand_dir
+        if profiles_dir.is_dir():
+            subdirs = sorted(
+                p for p in profiles_dir.iterdir()
+                if p.is_dir() and not p.name.startswith(".")
+            )
+            if len(subdirs) == 1:
+                return subdirs[0]
+            for p in subdirs:
+                if p.name == "default" and (p / "memory.yaml").exists():
+                    return p
+            for p in subdirs:
+                if (p / "memory.yaml").exists():
+                    return p
+        if candidates:
+            return profiles_dir / candidates[0]
+        return None
+
+    def _resolve_memory_yaml_path(self, cfg_path: Path) -> Optional[Path]:
+        prof_dir = self._resolve_profile_dir(cfg_path)
+        if prof_dir is None:
+            return None
+        return prof_dir / "memory.yaml"
+
+    def _load_protocol_block(self, cfg_path: Path) -> str:
+        """从 profile 下的 persona.yaml / memory.yaml 动态构建系统记忆协议与视角锚定。"""
+        try:
+            prof_dir = self._resolve_profile_dir(cfg_path)
+            if prof_dir is None:
+                return _STATIC_PROTOCOL_BLOCK
+            prof_name = prof_dir.name
+            default_name = (
+                prof_name.capitalize()
+                if (prof_name and prof_name.lower() not in ("default", "work"))
+                else "Assistant"
+            )
+            persona_dict: dict[str, Any] = {}
+            persona_yaml = prof_dir / "persona.yaml"
+            loaded_persona = _load_merged_yaml_dict(persona_yaml, None)
+            if isinstance(loaded_persona, dict):
+                persona_dict.update(loaded_persona)
+            elif persona_yaml.exists():
+                persona_dict.update(_parse_flat_yaml(persona_yaml.read_text(encoding="utf-8")))
+
+            mem_merged = _load_merged_yaml_dict(
+                prof_dir / "memory.yaml",
+                self._resolve_local_override_path(cfg_path),
+            )
+            if isinstance(mem_merged, dict) and isinstance(mem_merged.get("persona"), dict):
+                persona_dict.update(mem_merged["persona"])
+
+            enabled = _parse_bool(persona_dict.get("enabled", True))
+            agent_name = str(persona_dict.get("agent_name") or "").strip() or default_name
+            self_pronoun = str(persona_dict.get("self_pronoun") or "我").strip() or "我"
+            user_chat = str(persona_dict.get("user_chat_pronoun") or "你").strip() or "你"
+            user_diary = str(persona_dict.get("user_diary_label") or "他").strip() or "他"
+            raw_forbid = persona_dict.get("forbidden_self_pronouns")
+            if isinstance(raw_forbid, list):
+                forbidden = tuple(str(x).strip() for x in raw_forbid if str(x).strip())
+            elif raw_forbid is None:
+                forbidden = ("她",) if persona_dict else ()
+            else:
+                s_f = str(raw_forbid).strip("[] ")
+                forbidden = tuple(x.strip().strip("'\"") for x in s_f.split(",") if x.strip())
+            return _build_static_protocol_block(
+                persona_enabled=enabled,
+                agent_name=agent_name,
+                self_pronoun=self_pronoun,
+                user_chat_pronoun=user_chat,
+                user_diary_label=user_diary,
+                forbidden_self_pronouns=forbidden,
+            )
+        except Exception:
+            return _STATIC_PROTOCOL_BLOCK
 
     def _resolve_local_override_path(self, cfg_path: Path) -> Optional[Path]:
         """定位与 broker.yaml 同目录（或显式 memory_local_path）的 memory.local.yaml。"""
@@ -713,6 +831,7 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                 self._proactive_max_payload_chars,
             ) = self._load_proactive_settings(cfg_path)
             self._prefetch_chars, self._seed_k = self._load_prefetch_settings(cfg_path)
+            self._protocol_block = self._load_protocol_block(cfg_path)
             if self._proactive_enabled and self._proactive_event_capture and self._outbox_path().exists():
                 threading.Thread(
                     target=self._flush_outbox,
@@ -751,7 +870,7 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
 
     def system_prompt_block(self) -> str:
         try:
-            return _STATIC_PROTOCOL_BLOCK[:450]
+            return (getattr(self, "_protocol_block", "") or _STATIC_PROTOCOL_BLOCK)[:450]
         except Exception as exc:
             self._logger.warning("system_prompt_block failed: %s", exc)
             return ""
@@ -895,12 +1014,39 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                 mh for mh in (res.get("media_hits") or [])
                 if isinstance(mh, dict)
             ]
+            stance_block = str(res.get("stance_block") or "").strip()
+            pursuit_block = str(res.get("pursuit_block") or "").strip()
 
-            if not has_valid_hits and not diary_hits and not media_hits:
+            if (
+                not has_valid_hits
+                and not diary_hits
+                and not media_hits
+                and not stance_block
+                and not pursuit_block
+            ):
                 if prefix_lines:
                     self._last_recall = None
                     return "\n".join(prefix_lines)[:budget]
                 return ""
+
+            stance_section = (
+                f"[INTERNAL_STANCE]（仅指导本轮切入分寸，勿在回复中复述规则字面）\n{stance_block}"
+                if stance_block
+                else ""
+            )
+            pursuit_section = (
+                f"[PURSUIT_WHISPER]（我后台真实落盘的手稿线索）\n{pursuit_block}"
+                if pursuit_block
+                else ""
+            )
+            overlay_reserve = 0
+            if budget >= 600:
+                if stance_section:
+                    overlay_reserve += len(stance_section) + 1
+                if pursuit_section:
+                    overlay_reserve += len(pursuit_section) + 1
+                overlay_reserve = min(overlay_reserve, budget // 2)
+            base_budget = max(200, budget - overlay_reserve)
 
             lines: list[str] = []
             if rev is not None and prev_revision is not None and rev != prev_revision and has_valid_hits:
@@ -912,7 +1058,7 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
             if has_valid_hits:
                 index_header = "[MEMORY_INDEX]"
                 header_cost = len(index_header) + (1 if lines else 0)
-                if used + header_cost <= budget:
+                if used + header_cost <= base_budget:
                     index_entries: list[str] = []
                     sim_used = used + header_cost
                     ordered_hits = sorted(
@@ -927,13 +1073,29 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                         else:
                             raw_title = str(hit.get("title") or "").strip()
                             name = raw_title[:-3] if raw_title.lower().endswith(".md") else raw_title
-                        raw_summary = " ".join(str(hit.get("summary") or "").split()).strip()
-                        if not raw_summary:
-                            raw_summary = " ".join(str(hit.get("excerpt") or "").split()).strip()[:100]
-                        if len(raw_summary) > 120:
-                            raw_summary = raw_summary[:119].rstrip() + "…"
-                        entry = f"- {name} — {raw_summary}"
-                        if sim_used + len(entry) + 1 > budget:
+                        sec_heading = " ".join(str(hit.get("section_heading") or "").split()).strip()
+                        sec_excerpt = " ".join(str(hit.get("section_excerpt") or "").split()).strip()
+                        if sec_heading or sec_excerpt:
+                            body = sec_excerpt
+                            if not body:
+                                body = " ".join(str(hit.get("summary") or "").split()).strip()
+                            if not body:
+                                body = " ".join(str(hit.get("excerpt") or "").split()).strip()[:100]
+                            if len(body) > 140:
+                                body = body[:139].rstrip() + "…"
+                            entry = (
+                                f"- {name} › {sec_heading} — {body}"
+                                if sec_heading
+                                else f"- {name} — {body}"
+                            )
+                        else:
+                            raw_summary = " ".join(str(hit.get("summary") or "").split()).strip()
+                            if not raw_summary:
+                                raw_summary = " ".join(str(hit.get("excerpt") or "").split()).strip()[:100]
+                            if len(raw_summary) > 120:
+                                raw_summary = raw_summary[:119].rstrip() + "…"
+                            entry = f"- {name} — {raw_summary}"
+                        if sim_used + len(entry) + 1 > base_budget:
                             break
                         index_entries.append(entry)
                         sim_used += len(entry) + 1
@@ -947,20 +1109,26 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
             if diary_hits:
                 moments_header = "[RECALLED_MOMENTS]（我的旧日记片段）"
                 header_cost = len(moments_header) + (1 if lines else 0)
-                if used + header_cost < budget:
+                if used + header_cost < base_budget:
                     moment_entries: list[str] = []
                     sim_used = used + header_cost
                     for dh in diary_hits:
                         d_date = str(dh.get("entry_date") or "").strip()
                         d_time = str(dh.get("time_hm") or "").strip()
+                        occ = " ".join(str(dh.get("occurred_hint") or "").split()).strip()
                         d_content = " ".join(str(dh.get("content") or "").split()).strip()
                         if not d_content:
                             continue
                         if len(d_content) > 120:
                             d_content = d_content[:119].rstrip() + "…"
-                        stamp = f"{d_date} {d_time}".strip() if d_date else d_time
-                        entry = f"- [{stamp}] {d_content}" if stamp else f"- {d_content}"
-                        if sim_used + len(entry) + 1 > budget:
+                        if occ:
+                            rec_label = d_date or d_time
+                            stamp_label = f"记于 {rec_label} · 事发 {occ}" if rec_label else f"事发 {occ}"
+                            entry = f"- [{stamp_label}] {d_content}"
+                        else:
+                            stamp = f"{d_date} {d_time}".strip() if d_date else d_time
+                            entry = f"- [{stamp}] {d_content}" if stamp else f"- {d_content}"
+                        if sim_used + len(entry) + 1 > base_budget:
                             break
                         moment_entries.append(entry)
                         sim_used += len(entry) + 1
@@ -974,7 +1142,7 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
             if media_hits:
                 media_header = "[MEDIA_MOMENTS]（精选多模态记忆）"
                 header_cost = len(media_header) + (1 if lines else 0)
-                if used + header_cost < budget:
+                if used + header_cost < base_budget:
                     media_entries: list[str] = []
                     sim_used = used + header_cost
                     _type_label = {"image": "图片", "video": "短视频", "audio": "音频"}
@@ -992,7 +1160,7 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                         entry = f"- [{stamp}] {m_title}：{m_reason}"
                         if m_path:
                             entry += f" (asset: {m_path})"
-                        if sim_used + len(entry) + 1 > budget:
+                        if sim_used + len(entry) + 1 > base_budget:
                             break
                         media_entries.append(entry)
                         sim_used += len(entry) + 1
@@ -1002,7 +1170,17 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                         lines.extend(media_entries)
                         used = sim_used
 
-            total_recalled = count + diary_count + media_count
+            overlay_count = 0
+            for sec_block in (stance_section, pursuit_section):
+                if not sec_block:
+                    continue
+                add_cost = len(sec_block) + (1 if lines else 0)
+                if used + add_cost <= budget:
+                    lines.append(sec_block)
+                    used += add_cost
+                    overlay_count += 1
+
+            total_recalled = count + diary_count + media_count + overlay_count
             if total_recalled == 0:
                 return "\n".join(prefix_lines)[:budget] if prefix_lines else ""
             self._last_recall = RecallStatus(provider_label=self.name, count=total_recalled)
@@ -1531,14 +1709,19 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                     summary = " ".join(str(h.get("summary") or "").split()).strip()
                     if not summary:
                         summary = " ".join(str(h.get("excerpt") or "").split()).strip()[:100]
-                    hits_out.append(
-                        {
-                            "title": str(h.get("title") or ""),
-                            "path": str(h.get("path") or ""),
-                            "summary": summary,
-                            "score": h.get("score", 0.0),
-                        }
-                    )
+                    hit_item: dict[str, Any] = {
+                        "title": str(h.get("title") or ""),
+                        "path": str(h.get("path") or ""),
+                        "summary": summary,
+                        "score": h.get("score", 0.0),
+                    }
+                    if h.get("section_key"):
+                        hit_item["section_key"] = str(h.get("section_key") or "")
+                    if h.get("section_heading"):
+                        hit_item["section_heading"] = str(h.get("section_heading") or "")
+                    if h.get("section_excerpt"):
+                        hit_item["section_excerpt"] = str(h.get("section_excerpt") or "")
+                    hits_out.append(hit_item)
                 return json.dumps({"hits": hits_out, "total": len(hits_out)}, ensure_ascii=False)
 
             if tool_name == "memory_read":

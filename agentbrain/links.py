@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from collections.abc import Iterable
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ from agentbrain.parse import extract_links, split_frontmatter
 # 必须匹配 ^(FACT|ADR|PROJ)-\d{2}-.+$（含 .md 后缀），或属于白名单。
 LONGTERM_FILENAME_RE = re.compile(r"^(FACT|ADR|PROJ)-\d{2}-.+\.md$")
 LONGTERM_MOC_RE = re.compile(r"^MOC-.+\.md$")
-LONGTERM_WHITELIST = frozenset({"Lily.md", "STATE.md", "BOX.md", "_Overview.md"})
+LONGTERM_WHITELIST = frozenset({"STATE.md", "BOX.md", "_Overview.md", "COGNITION.md"})
 LONGTERM_PREFIX_RE = re.compile(r"^(FACT|ADR|PROJ)-(\d{2})-(.+)$")
 
 # 围栏代码块开闭标记（CommonMark：最多 3 个前导空格，至少 3 个 ` 或 ~）
@@ -28,7 +29,47 @@ _WIKILINK_SPAN_RE = re.compile(r"(!?)\[\[([^\[\]\r\n]+?)\]\]")
 _UNSAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 
 
-def validate_longterm_filename(rel_path: str) -> None:
+def effective_longterm_whitelist(
+    config: Any = None,
+    extra_whitelist: Iterable[str] | None = None,
+) -> frozenset[str]:
+    """合并基础白名单、PersonaConfig.entity_whitelist 与调用方附加白名单。"""
+    allowed: set[str] = set(LONGTERM_WHITELIST)
+    if isinstance(config, (set, frozenset, list, tuple)) and extra_whitelist is None:
+        extra_whitelist = config
+        config = None
+
+    if config is not None:
+        mem = getattr(config, "memory", None)
+        persona = getattr(mem, "persona", None) if mem is not None else getattr(config, "persona", None)
+        if persona is None and hasattr(config, "entity_whitelist"):
+            persona = config
+        if persona is not None:
+            for item in getattr(persona, "entity_whitelist", ()) or ():
+                clean = str(item or "").strip()
+                if clean:
+                    allowed.add(clean)
+            cog_file = str(getattr(persona, "cognition_file", "") or "").strip()
+            if cog_file:
+                allowed.add(cog_file)
+            agent_name = str(getattr(persona, "agent_name", "") or "").strip()
+            if agent_name and agent_name != "Assistant":
+                allowed.add(f"{agent_name}.md")
+
+    if extra_whitelist is not None:
+        for item in extra_whitelist:
+            clean = str(item or "").strip()
+            if clean:
+                allowed.add(clean)
+    return frozenset(allowed)
+
+
+def validate_longterm_filename(
+    rel_path: str,
+    config: Any = None,
+    *,
+    extra_whitelist: Iterable[str] | None = None,
+) -> None:
     """校验 20_LongTerm/ 下的新建或改名文件名是否符合命名契约。
 
     仅对 20_LongTerm/ 生效；10_Working/、30_Diary/、90_Archive/ 等不受限。
@@ -40,15 +81,16 @@ def validate_longterm_filename(rel_path: str) -> None:
     if not norm.lower().startswith("20_longterm/"):
         return
 
+    whitelist = effective_longterm_whitelist(config=config, extra_whitelist=extra_whitelist)
     filename = Path(norm).name
-    if filename in LONGTERM_WHITELIST:
+    if filename in whitelist:
         return
     if LONGTERM_FILENAME_RE.match(filename) or LONGTERM_MOC_RE.match(filename):
         return
 
     from agentbrain.proactive_apply import BatchValidationError
 
-    whitelist_str = " / ".join(sorted(LONGTERM_WHITELIST))
+    whitelist_str = " / ".join(sorted(whitelist))
     raise BatchValidationError(
         f"20_LongTerm/ 文件名不符合命名契约: {filename!r} (路径: {norm!r})。"
         f"允许格式: ^(FACT|ADR|PROJ)-\\d{{2}}-.+\\.md$ 或白名单 ({whitelist_str})"
@@ -555,7 +597,7 @@ def rename_note(
     new_rel = new_path.relative_to(profile_dir).as_posix()
 
     # 命名契约校验（20_LongTerm/ 下强制）
-    validate_longterm_filename(new_rel)
+    validate_longterm_filename(new_rel, config=config)
 
     same_file = old_path == new_path
     case_only_rename = (not same_file) and (old_path.resolve() == new_path.resolve())

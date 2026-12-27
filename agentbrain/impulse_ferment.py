@@ -29,6 +29,8 @@ from agentbrain.impulse import (
     ImpulseStore,
     _META_NOISE_RE,
     _clean_snippet,
+    render_impulse_summary,
+    resolve_impulse_persona,
     resolve_opener_meta,
 )
 from agentbrain.proactive_clock import ensure_utc
@@ -41,13 +43,12 @@ from agentbrain.proactive_worker import (
 from agentbrain.prompt_lib import load_soul
 
 _LOGGER = logging.getLogger(__name__)
-
-# ADR-63 守门：拦截指向 Lily 自己的第三人称「她」（保留对真正第三方女性的极少数合法提及外，
-# 念头卡片是第一人称「我」发给「你」的内部念头，出现「她」几乎恒为视角串台）
-_THIRD_PERSON_SHE_RE = re.compile(r"她")
+_UNSET = object()
+_DEFAULT_FORBIDDEN_SELF_RE = re.compile(r"她")
 
 # 不同 topic_type 的推荐候选发起模式池（按自然度排序，仍会避开最近 4 次冷却）
 _TOPIC_MODE_AFFINITY: dict[str, tuple[str, ...]] = {
+    "open_thread": ("callback_riff", "casual_ask", "playful_poke", "half_hook"),
     "cross_channel": ("callback_riff", "playful_poke", "gentle_check", "casual_ask", "half_hook"),
     "memory_echo": ("callback_riff", "half_hook", "quiet_musing", "weird_thought", "casual_ask"),
     "ongoing_thread": ("life_spark", "half_hook", "shared_wonder", "quick_choice", "callback_riff"),
@@ -99,20 +100,35 @@ def _build_ferment_system_prompt(config: AppConfig) -> str:
             raw_soul = ""
     light_soul = _extract_soul_for_diary(raw_soul) if raw_soul else ""
     persona_block = f"【人格底色】\n{light_soul}\n\n" if light_soul else ""
+
+    p_info = resolve_impulse_persona(config)
+    agent_name = p_info["agent_name"]
+    self_pron = p_info["self_pronoun"]
+    user_chat = p_info["user_chat_pronoun"]
+    user_diary = p_info["user_diary_label"]
+    casual_style = p_info["casual_channel_style"]
+    forbidden = p_info["forbidden_self_pronouns"]
+    forbidden_clause = (
+        f"绝不出现指代{self_pron}自己的第三人称（{'/'.join(forbidden)}），"
+        if forbidden
+        else ""
+    )
+    name_label = f"{self_pron}（{agent_name}）" if agent_name and agent_name != "Assistant" else self_pron
+
     return (
         f"{persona_block}"
-        "你现在在后台帮我（Lily）整理一条待发给对面的「你」的聊天念头。\n"
+        f"你现在在后台帮{name_label}整理一条待发给对面的「{user_chat}」的聊天念头。\n"
         "你的任务不是写最终消息，也不是写新闻摘要，而是把冷冰冰的素材消化成一个「熟念头」，"
-        "方便我待会儿发一条自然、轻巧、像真人随手发 QQ/微信 的短消息。\n\n"
+        f"方便{self_pron}待会儿发一条自然轻巧的短消息（风格要求：{casual_style}）。\n\n"
         "严格要求：\n"
-        "1. 第一人称视角锁定：素材里写的「他」就是眼前的「你」。你的输出里一律自称「我」、称对方「你」，"
-        "绝不出现指代我自己的第三人称「她」，绝不提触发器/插件/预算/念头池/记忆库等系统词。\n"
-        "2. 洗掉播报腔、时间戳和文艺散文腔：不要写“我刚翻了下记录”“像守着一壶没开的水”，"
-        "也不要凭空编造罐子/窗台/落叶小剧场；用平时熟人发 QQ 的直白松弛口语提炼那个具体念头。\n"
+        f"1. 第一人称视角锁定：素材里写的「{user_diary}」就是眼前的「{user_chat}」。你的输出里一律自称「{self_pron}」、称对方「{user_chat}」，"
+        f"{forbidden_clause}绝不提触发器/插件/预算/念头池/记忆库等系统词。\n"
+        "2. 洗掉播报腔、死板时间戳和文艺散文腔：不要写“我刚翻了下记录”“像守着一壶没开的水”，"
+        f"也不要凭空编造罐子/窗台/落叶小剧场；用{casual_style}提炼那个具体念头。\n"
         "3. 留接话缝隙：hook_angle 要指出怎么自然随口抛出去（像“改到哪儿了？我猜你昨晚趴下就睡了”这种轻巧熟人感），别把话说满。\n"
         "4. 只输出合法 JSON 对象，字段固定为：\n"
         '   {"opener_mode": "<候选之一>", "energy_level": "light|medium|deep", '
-        '"spark": "<我为什么突然想提这个，20-90字第一人称>", '
+        f'"spark": "<{self_pron}为什么突然想提这个，20-90字第一人称>", '
         '"hook_angle": "<具体切入点或留白提示，10-60字>", '
         '"avoid": "<针对这条的避坑提醒，10-50字>"}'
     )
@@ -122,9 +138,16 @@ def _build_ferment_user_prompt(
     card: dict[str, Any],
     candidate_modes: list[str],
     recent_sent_texts: list[str],
+    *,
+    now_utc: dt.datetime | None = None,
 ) -> str:
     bundle = card.get("context_bundle") or {}
-    summary = str(bundle.get("summary") or card.get("title") or "").strip()
+    t_type = str(card.get("topic_type") or "daily_detail")
+    if now_utc is not None:
+        rendered_summary, _ = render_impulse_summary(bundle, topic_type=t_type, now_utc=now_utc)
+        summary = (rendered_summary or str(card.get("title") or "")).strip()
+    else:
+        summary = str(bundle.get("summary") or card.get("title") or "").strip()
     backgrounds = [str(b).strip() for b in (bundle.get("background") or []) if str(b).strip()]
     tone_hint = str(bundle.get("tone_hint") or "").strip()
     is_work = bool(bundle.get("is_work_context"))
@@ -202,8 +225,10 @@ def validate_fermented_payload(
     *,
     fallback_mode: str,
     topic_type: str,
+    config: AppConfig | None = None,
+    forbidden_self_re: Any = _UNSET,
 ) -> tuple[str, str, dict[str, str]] | None:
-    """严格校验后台发酵 JSON；命中第三人称「她」或元噪音时拒绝返回 None。"""
+    """严格校验后台发酵 JSON；命中禁用第三人称自称或元噪音时拒绝返回 None。"""
     if not isinstance(raw, dict):
         return None
     raw_mode = str(raw.get("opener_mode") or "").strip()
@@ -224,8 +249,16 @@ def validate_fermented_payload(
     if _META_NOISE_RE.search(combined):
         _LOGGER.debug("impulse fermentation rejected: meta noise detected")
         return None
-    if _THIRD_PERSON_SHE_RE.search(spark):
-        _LOGGER.debug("impulse fermentation rejected: third-person '她' detected (ADR-63)")
+
+    if forbidden_self_re is not _UNSET:
+        eff_forbidden_re = forbidden_self_re
+    elif config is not None:
+        eff_forbidden_re = resolve_impulse_persona(config)["forbidden_re"]
+    else:
+        eff_forbidden_re = _DEFAULT_FORBIDDEN_SELF_RE
+
+    if eff_forbidden_re is not None and eff_forbidden_re.search(spark):
+        _LOGGER.debug("impulse fermentation rejected: forbidden third-person self pronoun detected")
         return None
 
     return (
@@ -280,7 +313,7 @@ def ferment_pending_impulses(
     failed = 0
     for card in candidates:
         cand_modes = _select_candidate_modes(card, recent_modes)
-        user_prompt = _build_ferment_user_prompt(card, cand_modes, recent_sent)
+        user_prompt = _build_ferment_user_prompt(card, cand_modes, recent_sent, now_utc=now_dt)
         try:
             raw_res = caller(config, sys_prompt, user_prompt)
         except Exception as exc:  # noqa: BLE001 —— fail-open
@@ -292,6 +325,7 @@ def ferment_pending_impulses(
             raw_res,
             fallback_mode=cand_modes[0],
             topic_type=str(card.get("topic_type") or "daily_detail"),
+            config=config,
         )
         if validated is None:
             failed += 1

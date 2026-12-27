@@ -196,12 +196,19 @@ def parse_conflict_sides(text: str) -> tuple[str, str, int] | None:
     return remote_text, local_text, conflict_count
 
 
-def _read_hot_max_chars(vault_root: Path, rel_posix: str, default_profile: str = "lily") -> int:
+def _read_hot_max_chars(vault_root: Path, rel_posix: str, default_profile: str = "") -> int:
     """从对应 profile 的 memory.yaml 读取 working.hot_max_chars，读不到则回退默认值。"""
     parts = Path(rel_posix).parts
-    profile = default_profile
+    profile = (default_profile or "").strip()
     if len(parts) >= 2 and parts[0].lower() == "profiles":
         profile = parts[1]
+    if not profile:
+        try:
+            from agentbrain.config import resolve_default_profile
+
+            profile = resolve_default_profile(vault_root)
+        except Exception:  # noqa: BLE001
+            profile = "default"
     candidates = [
         vault_root / "profiles" / profile / "memory.yaml",
         vault_root / "memory.yaml",
@@ -677,7 +684,7 @@ def resolve_conflicts(
     rel_paths: list[str] | None = None,
     *,
     dry_run: bool = False,
-    profile: str = "lily",
+    profile: str = "",
     notices_path: Path | None = None,
     write_notices: bool = True,
     now: dt.datetime | None = None,

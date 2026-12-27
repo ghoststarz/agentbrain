@@ -1,7 +1,7 @@
-"""好奇心驱动的全球多语种自主网页浏览与新闻探索模块（Explorer）。
+"""好奇心驱动的全球多语种自主网页浏览、新闻探索与 EIG 研习调度模块（Explorer）。
 
 设计目标：
-- 不依赖固定 RSS，不强求与用户近期工作相关，由 Lily 顺着自己的好奇心与全球新闻自由翻阅；
+- 不依赖固定 RSS，不强求与用户近期工作相关，顺着自主好奇心、求知饥饿度（EIG）与全球新闻自由翻阅；
 - 复用 Hermes profile（.env）里已配好的搜索/抓取密钥：
   * Brave Search（BRAVE_SEARCH_API_KEY）：日常主力，覆盖全球网页 + 全球新闻，不限语种；
   * Firecrawl（FIRECRAWL_API_KEY）：正文阅读器（/v1/scrape 干净 Markdown），也作搜索备援；
@@ -39,7 +39,6 @@ from agentbrain.impulse import (
     _clean_snippet,
 )
 from agentbrain.impulse_ferment import (
-    _THIRD_PERSON_SHE_RE,
     _default_model_caller,
 )
 from agentbrain.proactive_clock import ensure_utc
@@ -63,8 +62,8 @@ _BLOCKED_DOMAINS = frozenset({
     "baijiahao.baidu.com",
 })
 
-# 默认好奇心种子（可随探索结果自动演化增补）
-_DEFAULT_INTEREST_SEEDS: tuple[str, ...] = (
+# 中性默认好奇心种子（优先读取 config.memory.persona.interest_seeds，未配置时回退此处）
+_DEFAULT_NEUTRAL_INTEREST_SEEDS: tuple[str, ...] = (
     "独立游戏 奇特机制与视觉设计",
     "世界奇怪冷知识与有趣科学发现",
     "建筑 光影 展陈与城市角落美学",
@@ -72,6 +71,44 @@ _DEFAULT_INTEREST_SEEDS: tuple[str, ...] = (
     "奇妙的工业设计与日常小物",
     "全球有趣科技与文化新闻",
 )
+
+
+def _resolve_agent_name(config: AppConfig) -> str:
+    persona = getattr(config.memory, "persona", None)
+    if persona is not None:
+        name = str(getattr(persona, "agent_name", "") or "").strip()
+        if name:
+            return name
+    prof = str(getattr(config.memory, "profile", "") or "").strip()
+    if prof and prof.lower() not in ("default", "work"):
+        return prof.capitalize()
+    return "Assistant"
+
+
+def _resolve_interest_seeds(config: AppConfig) -> tuple[str, ...]:
+    persona = getattr(config.memory, "persona", None)
+    if persona is not None:
+        seeds = tuple(
+            str(x).strip()
+            for x in (getattr(persona, "interest_seeds", ()) or ())
+            if str(x).strip()
+        )
+        if seeds:
+            return seeds
+    return _DEFAULT_NEUTRAL_INTEREST_SEEDS
+
+
+def _resolve_forbidden_self_re(config: AppConfig) -> re.Pattern[str] | None:
+    persona = getattr(config.memory, "persona", None)
+    if persona is not None:
+        compiler = getattr(persona, "compile_forbidden_self_re", None)
+        if callable(compiler):
+            return compiler()
+        raw = getattr(persona, "forbidden_self_pronouns", None)
+        if raw is not None:
+            toks = [re.escape(str(x).strip()) for x in raw if str(x).strip()]
+            return re.compile("|".join(toks)) if toks else None
+    return re.compile("她")
 
 # 无模型时的兜底多语种探索方向（主查词, 跨语种补查词列表, 是否新闻）
 _FALLBACK_TOPICS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
@@ -119,7 +156,7 @@ def resolve_search_credentials(config: AppConfig) -> dict[str, str]:
     if len(creds) == len(wanted):
         return creds
 
-    profile = (config.memory.proactive.hermes_profile or config.memory.profile or "lily").strip()
+    profile = (config.memory.proactive.hermes_profile or config.memory.profile or "default").strip()
     candidates: list[Path] = []
     if config.memory.proactive.hermes_home:
         hh = Path(config.memory.proactive.hermes_home)
@@ -165,10 +202,11 @@ def _interest_similar(a: str, b: str) -> bool:
 
 def _load_explorer_state(config: AppConfig) -> dict[str, Any]:
     path = _explorer_state_path(config)
+    seeds = list(_resolve_interest_seeds(config))
     base: dict[str, Any] = {
         "seen_urls": {},
         "daily_stats": {},
-        "interests": list(_DEFAULT_INTEREST_SEEDS),
+        "interests": seeds,
         "derived_interests": [],
         "recent_topics": [],
         "cursor": 0,
@@ -219,11 +257,12 @@ def _append_explore_log(
         entry_block = f"- **[{time_s} · {tag}] {title}**\n  {spark}\n"
 
         if not log_path.is_file():
+            agent_name = _resolve_agent_name(config)
             content = (
                 "---\n"
                 "type: working\n"
                 "title: 上网见闻与想法\n"
-                "summary: Lily 自主上网翻到的新鲜事与随手想法（自动记录，按日归档）\n"
+                f"summary: {agent_name} 自主上网翻到的新鲜事与随手想法（自动记录，按日归档）\n"
                 "---\n\n"
                 "# 上网见闻与想法\n\n"
                 f"{day_header}\n\n"
@@ -587,8 +626,8 @@ def _plan_exploration_topic(
     want_news: bool,
     model_caller: Callable[[AppConfig, str, str], dict[str, Any]] | None,
 ) -> tuple[str, list[str], bool]:
-    """决定这次自己想翻什么：优先后台模型按我的好奇心规划，无模型时走种子轮换。"""
-    core_interests = list(_DEFAULT_INTEREST_SEEDS)
+    """决定这次自己想翻什么：优先后台模型按好奇心规划，无模型时走种子轮换。"""
+    core_interests = list(_resolve_interest_seeds(config))
     derived = list(state.get("derived_interests") or [])
     recent_topics = list(state.get("recent_topics") or [])
     idx = int(state.get("cursor") or 0) % len(_FALLBACK_TOPICS)
@@ -605,9 +644,10 @@ def _plan_exploration_topic(
         except Exception:  # noqa: BLE001
             raw_soul = ""
     light_soul = _extract_soul_for_diary(raw_soul) if raw_soul else ""
+    agent_name = _resolve_agent_name(config)
     sys_prompt = (
         f"{light_soul}\n\n"
-        "你是我（Lily）的后台好奇心漫游规划器。现在我想自己去网上随便翻点有意思的东西（不强求跟用户工作相关，纯粹看我感兴趣的新鲜事、冷知识、艺术设计、独立游戏或全球有趣新闻）。\n"
+        f"你是我（{agent_name}）的后台好奇心漫游规划器。现在我想自己去网上随便翻点有意思的东西（不强求跟用户工作相关，纯粹看我感兴趣的新鲜事、冷知识、艺术设计、独立游戏或全球有趣新闻）。\n"
         "请输出严格 JSON：\n"
         '{"primary_query": "<最贴合话题的自然语种搜索词>", '
         '"fallback_queries": ["<如果第一语种搜不到好内容，换另一种语种意译补查的词，如英文或日文>"], '
@@ -645,16 +685,18 @@ def _digest_article_to_card(
     *,
     model_caller: Callable[[AppConfig, str, str], dict[str, Any]] | None,
 ) -> dict[str, Any] | None:
-    """把读完的网页消化成中文第一人称熟念头（绝不含任何 URL，绝不出现第三人称「她」）。"""
+    """把读完的网页消化成中文第一人称熟念头（绝不含任何 URL，绝不出现禁用自指第三人称）。"""
     title = _clean_snippet(str(article.get("title") or ""), 100)
     body = str(article.get("content") or article.get("snippet") or "").strip()[:3200]
     if not title or len(body) < 30:
         return None
 
+    forbidden_re = _resolve_forbidden_self_re(config)
+
     if model_caller is None:
         # 无模型兜底：直接清洗成极简卡片（去除任何 URL）
         clean_summary = _URL_IN_TEXT_RE.sub("", _clean_snippet(body, 110)).strip()
-        if not clean_summary or _THIRD_PERSON_SHE_RE.search(clean_summary):
+        if not clean_summary or (forbidden_re is not None and forbidden_re.search(clean_summary)):
             return None
         return {
             "worth_sharing": True,
@@ -666,8 +708,9 @@ def _digest_article_to_card(
             "new_interest": "",
         }
 
+    agent_name = _resolve_agent_name(config)
     sys_prompt = (
-        "你是我（Lily）的阅读消化器。我刚自己在网上逛完一篇网页（可能是中文、英文、日文或其他语种）。\n"
+        f"你是我（{agent_name}）的阅读消化器。我刚自己在网上逛完一篇网页（可能是中文、英文、日文或其他语种）。\n"
         "请判断这篇内容是不是真的有意思、有槽点、有画面感或值得跟朋友随口聊一句；如果是水文、广告、搬运营销号，直接标 worth_sharing=false。\n"
         "如果值得分享，请用我的第一人称中文口吻消化成一个熟念头，严格输出 JSON：\n"
         '{"worth_sharing": true/false, '
@@ -677,7 +720,7 @@ def _digest_article_to_card(
         '"hook_angle": "<怎么随口抛给对方聊，10-55字>", '
         '"avoid": "绝不附带网址或链接，不写新闻播报腔", '
         '"new_interest": "<可选：由此延伸出的一个新兴趣关键词，无则空串>"}\n'
-        "红线：绝不出现任何 http/https/www 网址；绝不出现指代我的第三人称「她」；绝不提触发器/插件/念头池。"
+        "红线：绝不出现任何 http/https/www 网址；绝不用第三人称指代我自己；绝不提触发器/插件/念头池。"
     )
     user_prompt = f"【标题】{title}\n【正文摘录】\n{body}"
     try:
@@ -695,7 +738,7 @@ def _digest_article_to_card(
     clean_title = _URL_IN_TEXT_RE.sub("", _clean_snippet(str(res.get("title") or title), 60)).strip()
     new_interest = _clean_snippet(str(res.get("new_interest") or ""), 30)
 
-    if len(spark) < 10 or _META_NOISE_RE.search(spark) or _THIRD_PERSON_SHE_RE.search(spark):
+    if len(spark) < 10 or _META_NOISE_RE.search(spark) or (forbidden_re is not None and forbidden_re.search(spark)):
         return None
 
     raw_mode = str(res.get("opener_mode") or "shared_wonder").strip()
@@ -721,11 +764,12 @@ def run_web_exploration(
     now_utc: dt.datetime | None = None,
     force: bool = False,
     want_news: bool | None = None,
+    allow_pursuit: bool = True,
     model_caller: Callable[[AppConfig, str, str], dict[str, Any]] | None = None,
     search_fn: Callable[..., list[dict[str, Any]]] | None = None,
     scrape_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
-    """执行一次后台自主网页漫游，消化成 world_watch 熟念头卡入池（严格 fail-open）。"""
+    """执行一次后台闲时探索：存在高 EIG 课题时按 ~70% 配额推进受控研习，~30% 自由偶遇漫游（严格 fail-open）。"""
     imp_cfg = config.memory.impulse
     if not imp_cfg.explore_enabled and not force:
         return {"ok": True, "added": 0, "skipped_reason": "disabled"}
@@ -734,14 +778,20 @@ def run_web_exploration(
     now_dt = ensure_utc(now_utc or target_store.clock.now_utc())
     local_day = now_dt.astimezone().date().isoformat()
 
+    # 近 30 分钟内有真人工作轮次时主动退避，绝不抢占工作期后台资源
+    if not force:
+        try:
+            from agentbrain.pursuits import has_recent_human_work_activity
+
+            if has_recent_human_work_activity(config, now_utc=now_dt, window_minutes=30.0):
+                return {"ok": True, "added": 0, "skipped_reason": "recent_human_work_backoff"}
+        except Exception:  # noqa: BLE001
+            pass
+
     state = _load_explorer_state(config)
     day_stat = state["daily_stats"].setdefault(local_day, {"runs": 0, "exa_calls": 0, "added": 0})
     if not force and int(day_stat.get("runs") or 0) >= int(imp_cfg.explore_daily_cap):
         return {"ok": True, "added": 0, "skipped_reason": "daily_cap_reached", "runs_today": day_stat["runs"]}
-
-    creds = resolve_search_credentials(config)
-    if search_fn is None and not any(creds.get(k) for k in ("BRAVE_SEARCH_API_KEY", "FIRECRAWL_API_KEY", "EXA_API_KEY")):
-        return {"ok": True, "added": 0, "skipped_reason": "no_search_credentials"}
 
     # 解析后台 LLM 调用器（无配置时自动退回无模型轻量模式，不报错）
     active_model_caller = model_caller
@@ -751,6 +801,44 @@ def run_web_exploration(
             active_model_caller = _default_model_caller
         except ProactiveConfigError:
             active_model_caller = None
+
+    # EIG 驱动配额接管：当存在高 EIG 待印证假设/未决张力/活跃手稿时，分配 ~70% 槽位执行 1 步有界研习
+    cursor_val = int(state.get("cursor") or 0)
+    if allow_pursuit and want_news is not True and (cursor_val % 10) < 7:
+        try:
+            from agentbrain.pursuits import rank_epistemic_candidates, run_pursuit_step
+
+            eig_candidates = rank_epistemic_candidates(config)
+            if eig_candidates:
+                p_res = run_pursuit_step(
+                    config,
+                    eig_candidates[0],
+                    store=target_store,
+                    now_utc=now_dt,
+                    model_caller=active_model_caller,
+                    search_fn=search_fn,
+                    force=True,
+                )
+                if p_res.get("executed"):
+                    day_stat["runs"] = int(day_stat.get("runs") or 0) + 1
+                    imp_added = int(p_res.get("impulse_added") or 0)
+                    day_stat["added"] = int(day_stat.get("added") or 0) + imp_added
+                    state["cursor"] = cursor_val + 1
+                    _save_explorer_state(config, state, now_utc=now_dt)
+                    return {
+                        "ok": True,
+                        "mode": "pursuit",
+                        "added": imp_added,
+                        "pursuit": p_res,
+                        "runs_today": day_stat["runs"],
+                        "exa_calls_today": day_stat["exa_calls"],
+                    }
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("pursuit slot fallback to serendipity web explore", exc_info=True)
+
+    creds = resolve_search_credentials(config)
+    if search_fn is None and not any(creds.get(k) for k in ("BRAVE_SEARCH_API_KEY", "FIRECRAWL_API_KEY", "EXA_API_KEY")):
+        return {"ok": True, "added": 0, "skipped_reason": "no_search_credentials"}
 
     # 每天 2 次漫游里交替安排“兴趣乱翻”与“全球新闻”
     resolved_news = bool(want_news) if want_news is not None else (int(day_stat.get("runs") or 0) % 2 == 1)
@@ -875,13 +963,15 @@ def run_web_exploration(
                 state["recent_topics"] = ([digested["title"]] + recent_topics)[:8]
             new_int = str(digested.get("new_interest") or "").strip()
             derived = list(state.get("derived_interests") or [])
-            if new_int and not any(_interest_similar(new_int, old) for old in derived + list(_DEFAULT_INTEREST_SEEDS)):
+            core_seeds = list(_resolve_interest_seeds(config))
+            if new_int and not any(_interest_similar(new_int, old) for old in derived + core_seeds):
                 # 延伸词低权重追加到队尾，最多保留 8 个，绝不霸占核心兴趣前排
                 state["derived_interests"] = (derived + [new_int])[-8:]
 
     _save_explorer_state(config, state, now_utc=now_dt)
     return {
         "ok": True,
+        "mode": "serendipity",
         "added": added,
         "read_count": read_count,
         "candidates_found": len(items),

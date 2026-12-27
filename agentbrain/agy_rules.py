@@ -37,7 +37,10 @@ def build_agy_rules(config: AppConfig, target: str = "antigravity") -> str:
         f"{GENERATED_MARK}\n"
         f"<!-- 由 AgentBrain 自动生成，请勿手工编辑。改人格请改 SOUL.md，然后执行 `agentbrain sync-agy`。 -->\n\n"
     )
-    tool_rules = load_prompt("agy_tool_rules")
+    try:
+        tool_rules = load_prompt("agy_tool_rules", config=config)
+    except TypeError:
+        tool_rules = load_prompt("agy_tool_rules")
     return f"{header}{body}\n\n{tool_rules}\n"
 
 

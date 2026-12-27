@@ -33,7 +33,7 @@ def default_tokens_path() -> Path:
 
 
 def display_client_id(client_id: str) -> str:
-    """将内部鉴权 client_id 映射为对外展示来源（例如 hermes:lily -> hermes）。"""
+    """将内部鉴权 client_id 映射为对外展示来源（例如 hermes:default -> hermes）。"""
     clean = str(client_id or "").strip()
     if clean == "hermes" or clean.startswith("hermes:"):
         return "hermes"

@@ -200,7 +200,9 @@ def test_cross_channel_impulse_avoids_raw_client_name_and_uses_third_person_he(t
     assert cc
     assert "agy_ide" not in cc[0]["title"]
     assert "agy_ide" not in cc[0]["summary"]
-    assert "他之前提到" in cc[0]["summary"]
+    assert "他之前提到" not in cc[0]["summary"]
+    assert cc[0]["summary"].startswith("你")
+    assert "在桌面端提过：「今晚路过河边风挺舒服的」" in cc[0]["summary"]
 
 
 def test_note_preview_exposes_all_section_keys_and_selects_relevant_tail_sections() -> None:

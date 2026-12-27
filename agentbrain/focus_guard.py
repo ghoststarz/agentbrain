@@ -1,8 +1,9 @@
-"""本地专注防打扰开关（Focus Guard）：判断当前用户输入是否适合召回情景记忆（日记）。"""
+"""本地专注防打扰与域隔离判定（Focus Guard）：判断当前用户输入是否适合召回情景记忆与日常域笔记。"""
 
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from agentbrain.config import AppConfig
 
@@ -26,7 +27,14 @@ DEFAULT_PERSONAL_CUES: tuple[str, ...] = (
     "累了",
     "好累",
     "心累",
-    "烦",
+    "太累",
+    "有点累",
+    "心烦",
+    "烦躁",
+    "好烦",
+    "烦死",
+    "有点烦",
+    "真烦",
     "难过",
     "开心",
     "高兴",
@@ -37,8 +45,6 @@ DEFAULT_PERSONAL_CUES: tuple[str, ...] = (
     "心情",
     "想起",
     "那天",
-    "还记得",
-    "你记得",
     "最近怎么样",
     "在干嘛",
     "陪我",
@@ -50,8 +56,8 @@ DEFAULT_PERSONAL_CUES: tuple[str, ...] = (
     "想你",
 )
 
-# 弱回忆时间词：仅在没有强工程信号时作为破冰词
-_SOFT_MEMORY_CUES: tuple[str, ...] = ("上次", "以前")
+# 上下文跟随回忆词：仅在没有强工程/工作信号时作为生活破冰词，配工作信号时优先归 focused_work
+_SOFT_MEMORY_CUES: tuple[str, ...] = ("还记得", "你记得", "记得吗", "上次", "以前")
 
 DEFAULT_WORK_CJK_KEYWORDS: tuple[str, ...] = (
     "重构",
@@ -202,12 +208,6 @@ def evaluate_diary_recall(
     if stripped_lower.strip("。！？!?,.， ") in _TRIVIAL_WORDS:
         return False, "trivial", stripped, None
 
-    # 2. 显式放松通道
-    if mode_lower == "chat" or channel_lower in _CASUAL_CHANNELS:
-        if _has_code_or_traceback(raw):
-            return False, "casual_code_override", stripped, None
-        return True, "casual_channel", stripped, None
-
     # 读取可选配置扩展词
     extra_cues: tuple[str, ...] = ()
     extra_work: tuple[str, ...] = ()
@@ -217,27 +217,77 @@ def evaluate_diary_recall(
             extra_cues = tuple(getattr(ret, "focus_personal_cues", ()) or ())
             extra_work = tuple(getattr(ret, "focus_work_keywords", ()) or ())
 
-    # 3. 强生活/情绪/回忆破冰词（混合句走句级抽取 + 上限 2 条）
     all_cues = DEFAULT_PERSONAL_CUES + extra_cues
     hit_personal = any(cue.strip() and cue.strip().lower() in stripped_lower for cue in all_cues)
     has_work = _has_strong_work_signal(raw, extra_keywords=extra_work)
+
+    # 2. 显式放松通道（代码块/堆栈或无个人情绪子句的纯强工程请求照样切入专注工作）
+    if mode_lower == "chat" or channel_lower in _CASUAL_CHANNELS:
+        if _has_code_or_traceback(raw):
+            return False, "casual_code_override", stripped, None
+        if has_work and not hit_personal:
+            return False, "focused_work", stripped, None
+        if hit_personal and has_work:
+            eff_q = _extract_personal_clauses(raw, all_cues)
+            return True, "personal_cue", eff_q, 2
+        return True, "casual_channel", stripped, None
+
+    # 3. 强生活/情绪破冰词（混合句走句级抽取 + 上限 2 条）
     if hit_personal:
         if has_work:
             eff_q = _extract_personal_clauses(raw, all_cues)
             return True, "personal_cue", eff_q, 2
         return True, "personal_cue", stripped, None
 
-    # 4. 强工作信号
+    # 4. 强工作信号（即使含「还记得 / 记得吗 / 上次」也优先判定为 focused_work）
     if has_work:
         return False, "focused_work", stripped, None
 
-    # 4b. 弱回忆时间词（无强工作信号时归类为 personal_cue）
+    # 4b. 上下文跟随回忆词（无强工作信号时归类为 personal_cue）
     for cue in _SOFT_MEMORY_CUES:
         if cue in stripped_lower:
             return True, "personal_cue", stripped, None
 
     # 5. 其余普通日常对话
     return True, "normal_chat", stripped, None
+
+
+def resolve_domain_filter(
+    query: str,
+    *,
+    channel: str = "",
+    mode: str = "",
+    client_can_casual: bool = True,
+    config: AppConfig | None = None,
+) -> dict[str, Any]:
+    """统一输出本轮检索的专注工作态与域过滤策略。"""
+    allow_diary, diary_reason, effective_diary_query, max_diary_k = evaluate_diary_recall(
+        query,
+        channel=channel,
+        mode=mode,
+        client_can_casual=client_can_casual,
+        config=config,
+    )
+    is_focused_work = diary_reason in ("focused_work", "casual_code_override")
+    if not is_focused_work and not client_can_casual and diary_reason == "system_or_policy":
+        raw = str(query or "")
+        extra_work: tuple[str, ...] = ()
+        if config is not None:
+            ret = getattr(config.memory, "retrieval", None)
+            if ret is not None:
+                extra_work = tuple(getattr(ret, "focus_work_keywords", ()) or ())
+        if _has_code_or_traceback(raw) or _has_strong_work_signal(raw, extra_keywords=extra_work):
+            is_focused_work = True
+
+    exclude_domains: frozenset[str] = frozenset({"daily"}) if is_focused_work else frozenset()
+    return {
+        "focused_work": is_focused_work,
+        "exclude_domains": exclude_domains,
+        "allow_diary": allow_diary,
+        "diary_reason": diary_reason,
+        "effective_diary_query": effective_diary_query,
+        "max_diary_k": max_diary_k,
+    }
 
 
 def should_recall_diary(

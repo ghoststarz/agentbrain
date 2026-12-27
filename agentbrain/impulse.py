@@ -206,7 +206,18 @@ VALID_FEEDBACK_OUTCOMES = frozenset({
     "replied_brief",
     "ignored",
     "silent",
+    "corrected",
+    "bad_timing",
 })
+
+_FEEDBACK_CORRECTION_RE = re.compile(
+    r"记错了|不对|说反了|不是我|搞错了|没有这回事|没这回事|记混了|认错了|弄错了",
+    re.IGNORECASE,
+)
+_FEEDBACK_BAD_TIMING_RE = re.compile(
+    r"我在忙|先别聊|晚点说|开会中|在开会|正忙着|手头正忙|待会再聊|晚点再聊|没空聊",
+    re.IGNORECASE,
+)
 
 VALID_THREAD_STAGES = frozenset({"seed", "active", "resolved"})
 
@@ -214,7 +225,7 @@ _META_NOISE_RE = re.compile(
     r"触发器|（空）|\(空\)|插件|预算|ticker|NO_REPLY|\[内部触发|\[IMPORTANT:|\[INTERNAL NOTIFICATION|<USER_REQUEST>",
     re.IGNORECASE,
 )
-# 过滤不适合丢进 QQ 闲聊的工程指令、论文术语与过时进行时
+# 过滤不适合丢进日常闲聊的工程指令、论文术语与过时进行时
 _WORK_CMD_NOISE_RE = re.compile(
     r"(?:^|\s)1[、.]\s*.*2[、.]|改稿|按现在修改后的版本|全量测试|后台跑|提交\s*main|重启\s*mem-broker|pytest|git\s+push|markdown|空间门控|射电",
     re.IGNORECASE,
@@ -222,9 +233,210 @@ _WORK_CMD_NOISE_RE = re.compile(
 _STATE_SECTION_KEY_RE = re.compile(r"^<!--\s*section_key:\s*(.+?)\s*-->$")
 _WANDER_TAG_RE = re.compile(r"^(?:\[wander\]\s*)+", re.IGNORECASE)
 _DEDUPE_CLEAN_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
-_USER_PREFIX_RE = re.compile(r"^(?:User:|\[他/用户\]:)\s*", re.IGNORECASE)
-_ASSISTANT_SPLIT_RE = re.compile(r"\n(?:Assistant:|\[我/Lily\]:)", re.IGNORECASE)
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+_USER_PREFIX_RE = re.compile(r"^(?:User:|\[[^\]/\n]+/用户\]:)\s*", re.IGNORECASE)
+_ASSISTANT_SPLIT_RE = re.compile(r"\n(?:Assistant:|\[我/[^\]:\n]+\]:)", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
+_RHYTHM_DAY_CUTOFF_HOUR = 5
+
+
+def resolve_impulse_persona(config: AppConfig | None = None) -> dict[str, Any]:
+    """从 config.memory.persona 提取解耦后的人格配置；缺失时按 profile 安全兜底。"""
+    mem = getattr(config, "memory", None) if config is not None else None
+    persona = getattr(mem, "persona", None) if mem is not None else None
+    prof = str(getattr(mem, "profile", "") or "").strip()
+    fallback_name = prof.capitalize() if prof and prof.lower() not in ("default", "work") else "Assistant"
+
+    if persona is not None:
+        enabled = bool(getattr(persona, "enabled", True))
+        agent_name = str(getattr(persona, "agent_name", "") or "").strip() or fallback_name
+        self_pronoun = str(getattr(persona, "self_pronoun", "我") or "我")
+        user_chat_pronoun = str(getattr(persona, "user_chat_pronoun", "你") or "你")
+        user_diary_label = str(getattr(persona, "user_diary_label", "他") or "他")
+        raw_forbidden = getattr(persona, "forbidden_self_pronouns", ())
+        forbidden = tuple(str(x).strip() for x in (raw_forbidden or ()) if str(x).strip())
+        casual_style = str(
+            getattr(persona, "casual_channel_style", "")
+            or "自然松弛的熟人短消息口语，不端架子，不写播报腔"
+        )
+        compile_fn = getattr(persona, "compile_forbidden_self_re", None)
+        if not enabled:
+            forbidden_re = None
+        elif callable(compile_fn):
+            forbidden_re = compile_fn()
+        else:
+            forbidden_re = (
+                re.compile("|".join(re.escape(x) for x in forbidden))
+                if forbidden
+                else None
+            )
+    else:
+        enabled = True
+        agent_name = fallback_name
+        self_pronoun = "我"
+        user_chat_pronoun = "你"
+        user_diary_label = "他"
+        forbidden = ("她",)
+        casual_style = "自然松弛的熟人短消息口语，不端架子，不写播报腔"
+        forbidden_re = re.compile(r"她")
+
+    escaped_self = re.escape(self_pronoun)
+    assistant_split_re = (
+        _ASSISTANT_SPLIT_RE
+        if self_pronoun == "我"
+        else re.compile(rf"\n(?:Assistant:|\[(?:我|{escaped_self})/[^\]:\n]+\]:)", re.IGNORECASE)
+    )
+    return {
+        "enabled": enabled,
+        "agent_name": agent_name,
+        "self_pronoun": self_pronoun,
+        "user_chat_pronoun": user_chat_pronoun,
+        "user_diary_label": user_diary_label,
+        "forbidden_self_pronouns": forbidden,
+        "forbidden_re": forbidden_re,
+        "casual_channel_style": casual_style,
+        "assistant_split_re": assistant_split_re,
+    }
+
+
+def _rhythm_date(local_dt: dt.datetime) -> dt.date:
+    if local_dt.hour < _RHYTHM_DAY_CUTOFF_HOUR:
+        return local_dt.date() - dt.timedelta(days=1)
+    return local_dt.date()
+
+
+def render_relative_time(
+    occurred_at_us: int,
+    now_utc: dt.datetime,
+    tz: dt.tzinfo | None = None,
+) -> str:
+    """按 05:00 作息日边界动态渲染出口时刻的相对时间标签。"""
+    try:
+        occ_us = int(occurred_at_us or 0)
+    except (TypeError, ValueError):
+        return ""
+    if occ_us <= 0:
+        return ""
+
+    now_dt = ensure_utc(now_utc)
+    occ_utc = dt.datetime.fromtimestamp(occ_us / 1_000_000, tz=dt.timezone.utc)
+    local_now = now_dt.astimezone(tz) if tz is not None else now_dt.astimezone()
+    local_occ = occ_utc.astimezone(tz) if tz is not None else occ_utc.astimezone()
+
+    delta_sec = max(0.0, (now_dt - occ_utc).total_seconds())
+    if delta_sec < 40 * 60:
+        return "刚才"
+
+    now_rday = _rhythm_date(local_now)
+    occ_rday = _rhythm_date(local_occ)
+    day_diff = (now_rday - occ_rday).days
+    h = local_occ.hour
+
+    if day_diff <= 0:
+        if 5 <= h < 12:
+            return "今天上午"
+        if 12 <= h < 18:
+            return "今天下午"
+        return "今晚"
+    if day_diff == 1:
+        if h >= 18 or h < 5:
+            return "昨晚"
+        return "昨天"
+    if day_diff == 2:
+        return "前天"
+    return local_occ.strftime("%m-%d")
+
+
+def render_impulse_summary(
+    bundle: dict[str, Any],
+    *,
+    topic_type: str = "",
+    now_utc: dt.datetime,
+    tz: dt.tzinfo | None = None,
+) -> tuple[str, str]:
+    """仅在发酵或取卡/预览出口时刻动态拼装相对时间与第二人称引述，绝不在入池时预烘焙。"""
+    if not isinstance(bundle, dict):
+        return "", ""
+    occ_us = int(bundle.get("occurred_at_us") or 0)
+    rel_time = render_relative_time(occ_us, now_utc, tz=tz) if occ_us > 0 else ""
+
+    speaker_role = str(bundle.get("speaker_role") or "").strip().lower()
+    raw_snippet = str(bundle.get("raw_snippet") or "").strip()
+    channel_label = str(bundle.get("source_channel_label") or "").strip()
+
+    if speaker_role == "user" and raw_snippet:
+        time_part = rel_time or "之前"
+        if channel_label:
+            return f"你{time_part}在{channel_label}提过：「{raw_snippet}」", rel_time
+        return f"你{time_part}提过：「{raw_snippet}」", rel_time
+
+    if topic_type == "open_thread" and occ_us > 0:
+        recap = str(bundle.get("thread_recap") or bundle.get("summary") or "").strip()
+        if rel_time and recap:
+            return f"[{rel_time}聊到一半] {recap}", rel_time
+        return recap, rel_time
+
+    if topic_type == "memory_echo" and occ_us > 0:
+        body = raw_snippet or str(bundle.get("summary") or "").strip()
+        entry_date = str(bundle.get("entry_date") or "").strip()
+        if entry_date and rel_time and rel_time != entry_date[5:]:
+            return f"[{entry_date} · {rel_time}] {body}", rel_time
+        tag = rel_time or entry_date
+        return (f"[{tag}] {body}" if tag else body), rel_time
+
+    return str(bundle.get("summary") or "").strip(), rel_time
+
+
+def classify_feedback_polarity(
+    outcome: str,
+    *,
+    reply_text: str = "",
+    note: str = "",
+) -> str:
+    """多维反馈极性分类：识别事实纠错与忙碌打扰，避免把长篇纠错当正向深聊加分。"""
+    clean_outcome = str(outcome or "").strip().lower()
+    sample = f"{reply_text or ''} {note or ''}".strip()
+    if clean_outcome == "corrected" or (sample and _FEEDBACK_CORRECTION_RE.search(sample)):
+        return "corrected"
+    if clean_outcome == "bad_timing" or (sample and _FEEDBACK_BAD_TIMING_RE.search(sample)):
+        return "bad_timing"
+    if clean_outcome == "replied_deep":
+        return "engaged_positive"
+    if clean_outcome == "replied_brief":
+        return "engaged_brief"
+    if clean_outcome == "ignored":
+        return "ignored"
+    return "silent"
+
+
+def _extract_cjk_ascii_bigrams(text: str) -> set[str]:
+    sample = str(text or "").lower()
+    grams: set[str] = set()
+    for run in _CJK_RUN_RE.findall(sample):
+        if len(run) == 1:
+            grams.add(run)
+        else:
+            for i in range(len(run) - 1):
+                grams.add(run[i : i + 2])
+    for tok in _ASCII_TOKEN_RE.findall(sample):
+        grams.add(tok)
+    return grams
+
+
+def _bigram_containment(old_grams: set[str], candidate_text: str) -> float:
+    if not old_grams:
+        return 0.0
+    cand_grams = _extract_cjk_ascii_bigrams(candidate_text)
+    if not cand_grams:
+        return 0.0
+    denom = min(len(old_grams), len(cand_grams))
+    if denom < 2:
+        return 0.0
+    overlap = len(old_grams & cand_grams)
+    if overlap < 2:
+        return 0.0
+    return overlap / denom
 
 IMPULSE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS impulse_pool (
@@ -292,6 +504,13 @@ CREATE TABLE IF NOT EXISTS opener_feedback (
     negative_count INTEGER NOT NULL DEFAULT 0,
     last_dispatched_us INTEGER NOT NULL DEFAULT 0,
     last_feedback_us INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS slot_timing_backoff (
+    hour_slot INTEGER PRIMARY KEY,
+    penalty_until_us INTEGER NOT NULL DEFAULT 0,
+    backoff_count INTEGER NOT NULL DEFAULT 0,
+    updated_at_us INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -644,7 +863,7 @@ class ImpulseStore:
         rows = conn.execute(
             """
             SELECT topic_type FROM impulse_pool
-            WHERE status IN ('dispatched', 'replied_deep', 'replied_brief', 'ignored')
+            WHERE status IN ('dispatched', 'replied_deep', 'replied_brief', 'ignored', 'corrected', 'bad_timing')
               AND dispatched_at_us IS NOT NULL
             ORDER BY dispatched_at_us DESC
             LIMIT ?
@@ -661,7 +880,7 @@ class ImpulseStore:
         rows = conn.execute(
             """
             SELECT topic_type, opener_mode, opener_category FROM impulse_pool
-            WHERE status IN ('dispatched', 'replied_deep', 'replied_brief', 'ignored')
+            WHERE status IN ('dispatched', 'replied_deep', 'replied_brief', 'ignored', 'corrected', 'bad_timing')
               AND dispatched_at_us IS NOT NULL
             ORDER BY dispatched_at_us DESC
             LIMIT ?
@@ -680,7 +899,7 @@ class ImpulseStore:
             """
             SELECT dispatched_text FROM impulse_pool
             WHERE dispatched_text IS NOT NULL AND TRIM(dispatched_text) != ''
-              AND status IN ('dispatched', 'replied_deep', 'replied_brief', 'ignored')
+              AND status IN ('dispatched', 'replied_deep', 'replied_brief', 'ignored', 'corrected', 'bad_timing')
             ORDER BY dispatched_at_us DESC, id DESC
             LIMIT ?
             """,
@@ -734,8 +953,9 @@ class ImpulseStore:
         limit: int = 2,
         now_utc: dt.datetime | None = None,
     ) -> list[dict[str, Any]]:
-        """列出高分未发酵的 pending 卡片（供后台发酵模块消费）。"""
-        now_us = self._now_us(now_utc)
+        """列出高分未发酵的 pending 卡片（供后台发酵模块消费，出口动态渲染相对时间）。"""
+        now_dt = ensure_utc(now_utc or self.clock.now_utc())
+        now_us = dt_to_us(now_dt)
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -752,15 +972,28 @@ class ImpulseStore:
             for r in rows:
                 try:
                     bundle = json.loads(str(r["context_bundle_json"] or "{}"))
+                    if not isinstance(bundle, dict):
+                        bundle = {}
                 except json.JSONDecodeError:
                     bundle = {}
-                mode, meta = resolve_opener_meta(r["opener_mode"], str(r["topic_type"] or ""))
+                t_type = str(r["topic_type"])
+                rendered_summary, rel_time = render_impulse_summary(
+                    bundle,
+                    topic_type=t_type,
+                    now_utc=now_dt,
+                )
+                view_bundle = dict(bundle)
+                if rendered_summary:
+                    view_bundle["summary"] = rendered_summary
+                if rel_time:
+                    view_bundle["relative_time"] = rel_time
+                mode, meta = resolve_opener_meta(r["opener_mode"], t_type)
                 out.append({
                     "id": int(r["id"]),
-                    "topic_type": str(r["topic_type"]),
+                    "topic_type": t_type,
                     "title": str(r["title"]),
                     "grounding": str(r["grounding"]),
-                    "context_bundle": bundle,
+                    "context_bundle": view_bundle,
                     "salience": float(r["salience"]),
                     "trigger_hint": str(r["trigger_hint"]),
                     "opener_mode": mode,
@@ -834,6 +1067,16 @@ class ImpulseStore:
             )
             return True
 
+    def _get_slot_backoff_multiplier(self, conn: sqlite3.Connection, local_hour: int, now_us: int) -> float:
+        row = conn.execute(
+            "SELECT penalty_until_us, backoff_count FROM slot_timing_backoff WHERE hour_slot = ?",
+            (int(local_hour) % 24,),
+        ).fetchone()
+        if row is None or int(row["penalty_until_us"] or 0) <= now_us:
+            return 1.0
+        cnt = max(1, int(row["backoff_count"] or 1))
+        return max(0.35, round(0.70 ** min(3, cnt), 3))
+
     def _score_candidate(
         self,
         row: sqlite3.Row,
@@ -846,6 +1089,7 @@ class ImpulseStore:
         recent_types: list[str],
         recent_modes: list[tuple[str, str]],
         rhythm_profile: dict[str, Any] | None = None,
+        slot_backoff_mult: float = 1.0,
     ) -> tuple[float, dict[str, float]]:
         topic_type = str(row["topic_type"])
         salience = float(row["salience"])
@@ -914,6 +1158,7 @@ class ImpulseStore:
                     period_bonus *= 1.12
 
         ferment_bonus = 1.18 if row["fermented_at_us"] is not None else 1.0
+        eff_period_bonus = period_bonus * slot_backoff_mult
         score = round(
             salience
             * type_weight
@@ -921,7 +1166,7 @@ class ImpulseStore:
             * diversity_penalty
             * opener_diversity
             * freshness
-            * period_bonus
+            * eff_period_bonus
             * ferment_bonus,
             4,
         )
@@ -932,7 +1177,7 @@ class ImpulseStore:
             "diversity_penalty": round(diversity_penalty, 3),
             "opener_diversity": round(opener_diversity, 3),
             "freshness": round(freshness, 3),
-            "period_bonus": round(period_bonus, 3),
+            "period_bonus": round(eff_period_bonus, 3),
             "ferment_bonus": round(ferment_bonus, 3),
         }
         return score, breakdown
@@ -978,6 +1223,7 @@ class ImpulseStore:
             opener_weights = self._get_opener_weights(conn)
             recent_types = self._recent_dispatched_types(conn, limit=3)
             recent_modes = self._recent_dispatched_modes(conn, limit=4)
+            slot_backoff_mult = self._get_slot_backoff_multiplier(conn, local_hour, now_us)
 
             scored: list[tuple[float, dict[str, float], sqlite3.Row]] = []
             for r in rows:
@@ -991,6 +1237,7 @@ class ImpulseStore:
                     recent_types=recent_types,
                     recent_modes=recent_modes,
                     rhythm_profile=rhythm_profile,
+                    slot_backoff_mult=slot_backoff_mult,
                 )
                 if score >= min_score:
                     scored.append((score, breakdown, r))
@@ -1050,7 +1297,18 @@ class ImpulseStore:
             except json.JSONDecodeError:
                 bundle = {}
 
-            fermented = bundle.get("fermented") if isinstance(bundle.get("fermented"), dict) else None
+            rendered_summary, rel_time = render_impulse_summary(
+                bundle,
+                topic_type=topic_type,
+                now_utc=now_dt,
+            )
+            view_bundle = dict(bundle)
+            if rendered_summary:
+                view_bundle["summary"] = rendered_summary
+            if rel_time:
+                view_bundle["relative_time"] = rel_time
+
+            fermented = view_bundle.get("fermented") if isinstance(view_bundle.get("fermented"), dict) else None
             recent_sent = self._recent_sent_texts_conn(conn, limit=3)
 
             return {
@@ -1058,7 +1316,7 @@ class ImpulseStore:
                 "topic_type": topic_type,
                 "title": str(best_row["title"]),
                 "grounding": grounding,
-                "context_bundle": bundle,
+                "context_bundle": view_bundle,
                 "salience": float(best_row["salience"]),
                 "trigger_hint": str(best_row["trigger_hint"]),
                 "opener_mode": opener_mode,
@@ -1082,15 +1340,24 @@ class ImpulseStore:
         impulse_id: int,
         outcome: str,
         note: str = "",
+        reply_text: str = "",
         sent_text: str = "",
         thread_seed: dict[str, Any] | None = None,
         now_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
-        """把真实互动结果写回念头池与双维权重（正反馈涨权、忽略降权、沉默不惩罚）。"""
+        """把真实互动结果写回念头池与双维权重（区分正向深聊、事实纠错、忙碌打扰、忽略与沉默）。"""
         if outcome not in VALID_FEEDBACK_OUTCOMES:
             raise ValueError(f"unsupported feedback outcome: {outcome!r}")
-        now_us = self._now_us(now_utc)
+        now_dt = ensure_utc(now_utc or self.clock.now_utc())
+        now_us = dt_to_us(now_dt)
+        polarity = classify_feedback_polarity(outcome, reply_text=reply_text, note=note)
+        effective_status = (
+            "corrected"
+            if polarity == "corrected"
+            else ("bad_timing" if polarity == "bad_timing" else outcome)
+        )
         clean_sent = _clean_snippet(sent_text, 240) if sent_text and outcome != "silent" else ""
+        feedback_memo = _clean_snippet(f"{note} {reply_text}".strip(), 200)
 
         with self._connect(immediate=True) as conn:
             row = conn.execute(
@@ -1120,6 +1387,7 @@ class ImpulseStore:
                     "topic_type": topic_type,
                     "opener_mode": opener_mode,
                     "outcome": prev_status,
+                    "polarity": classify_feedback_polarity(prev_status),
                     "new_weight": float(fb_cur["weight"]) if fb_cur is not None else 1.0,
                     "new_opener_weight": float(ofb_cur["weight"]) if ofb_cur is not None else 1.0,
                 }
@@ -1130,7 +1398,7 @@ class ImpulseStore:
                     SET status = ?, feedback_at_us = ?, feedback_note = ?, dispatched_text = ?
                     WHERE id = ?
                     """,
-                    (outcome, now_us, _clean_snippet(note, 200), clean_sent, int(impulse_id)),
+                    (effective_status, now_us, feedback_memo, clean_sent, int(impulse_id)),
                 )
             else:
                 conn.execute(
@@ -1139,7 +1407,7 @@ class ImpulseStore:
                     SET status = ?, feedback_at_us = ?, feedback_note = ?
                     WHERE id = ?
                     """,
-                    (outcome, now_us, _clean_snippet(note, 200), int(impulse_id)),
+                    (effective_status, now_us, feedback_memo, int(impulse_id)),
                 )
 
             # 1) 更新 topic_feedback 权重
@@ -1152,13 +1420,18 @@ class ImpulseStore:
             neu = int(fb["neutral_count"]) if fb is not None else 0
             neg = int(fb["negative_count"]) if fb is not None else 0
 
-            if outcome == "replied_deep":
+            if polarity == "engaged_positive":
                 weight = round(min(1.80, weight + 0.12), 4)
                 pos += 1
-            elif outcome == "replied_brief":
+            elif polarity == "engaged_brief":
                 weight = round(weight + (1.0 - weight) * 0.15, 4)
                 neu += 1
-            elif outcome == "ignored":
+            elif polarity == "corrected":
+                weight = round(max(0.35, weight - 0.04), 4)
+                neg += 1
+            elif polarity == "bad_timing":
+                neu += 1
+            elif polarity == "ignored":
                 weight = round(max(0.35, weight - 0.12), 4)
                 neg += 1
 
@@ -1188,13 +1461,18 @@ class ImpulseStore:
             o_neu = int(ofb["neutral_count"]) if ofb is not None else 0
             o_neg = int(ofb["negative_count"]) if ofb is not None else 0
 
-            if outcome == "replied_deep":
+            if polarity == "engaged_positive":
                 o_weight = round(min(1.65, o_weight + 0.10), 4)
                 o_pos += 1
-            elif outcome == "replied_brief":
+            elif polarity == "engaged_brief":
                 o_weight = round(o_weight + (1.0 - o_weight) * 0.15, 4)
                 o_neu += 1
-            elif outcome == "ignored":
+            elif polarity == "corrected":
+                o_weight = round(max(0.45, o_weight - 0.04), 4)
+                o_neg += 1
+            elif polarity == "bad_timing":
+                o_neu += 1
+            elif polarity == "ignored":
                 o_weight = round(max(0.45, o_weight - 0.10), 4)
                 o_neg += 1
 
@@ -1214,9 +1492,26 @@ class ImpulseStore:
                 (opener_mode, o_weight, o_pos, o_neu, o_neg, now_us),
             )
 
-        # 3) replied_deep 可选反哺共同话题线索（ongoing_threads, source='conversation'）
+            slot_backoff_recorded = False
+            if polarity == "bad_timing":
+                local_hour = now_dt.astimezone().hour % 24
+                penalty_until_us = now_us + 7 * 86400 * 1_000_000
+                conn.execute(
+                    """
+                    INSERT INTO slot_timing_backoff (hour_slot, penalty_until_us, backoff_count, updated_at_us)
+                    VALUES (?, ?, 1, ?)
+                    ON CONFLICT(hour_slot) DO UPDATE SET
+                        penalty_until_us = excluded.penalty_until_us,
+                        backoff_count = slot_timing_backoff.backoff_count + 1,
+                        updated_at_us = excluded.updated_at_us
+                    """,
+                    (local_hour, penalty_until_us, now_us),
+                )
+                slot_backoff_recorded = True
+
+        # 3) 仅真实正向深聊才反哺共同话题线索（纠错或忙碌打扰绝不写入 ongoing_threads）
         seeded_thread: dict[str, Any] | None = None
-        if outcome == "replied_deep" and isinstance(thread_seed, dict):
+        if polarity == "engaged_positive" and isinstance(thread_seed, dict):
             seed_title = str(thread_seed.get("title") or "").strip()
             seed_summary = str(thread_seed.get("summary") or seed_title).strip()
             if len(seed_title) >= 4:
@@ -1233,13 +1528,99 @@ class ImpulseStore:
             "impulse_id": int(impulse_id),
             "topic_type": topic_type,
             "opener_mode": opener_mode,
-            "outcome": outcome,
+            "outcome": effective_status,
+            "polarity": polarity,
             "new_weight": weight,
             "new_opener_weight": o_weight,
         }
+        if slot_backoff_recorded:
+            res["slot_backoff_recorded"] = True
         if seeded_thread:
             res["seeded_thread"] = seeded_thread
         return res
+
+    def invalidate_by_retraction(
+        self,
+        *,
+        note_path: str = "",
+        section_key: str = "",
+        old_text: str = "",
+        now_utc: dt.datetime | None = None,
+    ) -> int:
+        """纠错/覆写级联失效：将引用被改写小节或与旧事实二元组包含率 >= 0.45 的待发念头标为 dropped。"""
+        clean_path = str(note_path or "").replace("\\", "/").strip()
+        clean_sec = str(section_key or "").strip()
+        clean_old = " ".join(str(old_text or "").split()).strip()
+        if not clean_path and not clean_sec and not clean_old:
+            return 0
+
+        note_stem = Path(clean_path).stem if clean_path else ""
+        old_grams = _extract_cjk_ascii_bigrams(clean_old) if clean_old else set()
+        now_us = self._now_us(now_utc)
+
+        with self._connect(immediate=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, title, grounding, context_bundle_json
+                FROM impulse_pool
+                WHERE status IN ('pending', 'fermented')
+                """
+            ).fetchall()
+            to_drop: list[int] = []
+            for r in rows:
+                cid = int(r["id"])
+                title = str(r["title"] or "")
+                grounding = str(r["grounding"] or "").replace("\\", "/")
+                try:
+                    bundle = json.loads(str(r["context_bundle_json"] or "{}"))
+                    if not isinstance(bundle, dict):
+                        bundle = {}
+                except json.JSONDecodeError:
+                    bundle = {}
+
+                ferm = bundle.get("fermented") if isinstance(bundle.get("fermented"), dict) else {}
+                spark = str(ferm.get("spark") or "")
+                summary = str(bundle.get("summary") or "")
+                raw_snip = str(bundle.get("raw_snippet") or "")
+                bgs = [str(x) for x in (bundle.get("background") or []) if str(x).strip()]
+                ref_note = str(bundle.get("note_path") or "").replace("\\", "/")
+                ref_sec = str(bundle.get("section_key") or "").strip()
+
+                matched = False
+                if clean_path:
+                    if clean_path in grounding or ref_note == clean_path:
+                        matched = True
+                    elif note_stem and not clean_sec and any(f"[记忆:{note_stem}]" in b for b in bgs):
+                        matched = True
+                if not matched and clean_sec:
+                    if clean_sec in grounding or ref_sec == clean_sec:
+                        matched = True
+                    elif any(clean_sec in b for b in bgs):
+                        matched = True
+                if not matched and old_grams:
+                    fields_to_check = [title, summary, raw_snip, spark, *bgs]
+                    combined_text = " ".join(x for x in fields_to_check if x)
+                    if any(_bigram_containment(old_grams, f_text) >= 0.45 for f_text in fields_to_check if f_text):
+                        matched = True
+                    elif _bigram_containment(old_grams, combined_text) >= 0.45:
+                        matched = True
+
+                if matched:
+                    to_drop.append(cid)
+
+            if to_drop:
+                placeholders = ",".join("?" for _ in to_drop)
+                conn.execute(
+                    f"""
+                    UPDATE impulse_pool
+                    SET status = 'dropped',
+                        feedback_at_us = ?,
+                        feedback_note = 'dropped_by_correction'
+                    WHERE id IN ({placeholders})
+                    """,
+                    (now_us, *to_drop),
+                )
+            return len(to_drop)
 
     def list_world_watch(self, *, limit: int = 10, days: int = 7) -> list[dict[str, Any]]:
         """列出近期自主上网看过的内容与我的想法（供 /auto seen 随时查看）。"""
@@ -1381,6 +1762,7 @@ class ImpulseStore:
             ]
             recent_sent = self._recent_sent_texts_conn(conn, limit=3)
 
+            now_dt = ensure_utc(now_utc or self.clock.now_utc())
             pending: list[dict[str, Any]] = []
             for r in pending_rows:
                 try:
@@ -1389,11 +1771,17 @@ class ImpulseStore:
                         bundle = {}
                 except json.JSONDecodeError:
                     bundle = {}
-                mode, meta = resolve_opener_meta(r["opener_mode"], str(r["topic_type"] or ""))
+                t_type = str(r["topic_type"])
+                rendered_summary, rel_time = render_impulse_summary(
+                    bundle,
+                    topic_type=t_type,
+                    now_utc=now_dt,
+                )
+                mode, meta = resolve_opener_meta(r["opener_mode"], t_type)
                 ferm = bundle.get("fermented") if isinstance(bundle.get("fermented"), dict) else None
                 pending.append({
                     "id": int(r["id"]),
-                    "topic_type": str(r["topic_type"]),
+                    "topic_type": t_type,
                     "opener_mode": mode,
                     "opener_category": str(r["opener_category"] or "") or meta["category"],
                     "energy_level": str(r["energy_level"] or "") or meta["energy_level"],
@@ -1403,7 +1791,8 @@ class ImpulseStore:
                     "grounding": str(r["grounding"]),
                     "salience": float(r["salience"]),
                     "trigger_hint": str(r["trigger_hint"]),
-                    "summary": str(bundle.get("summary") or ""),
+                    "summary": rendered_summary,
+                    "relative_time": rel_time,
                     "background_count": len(bundle.get("background") or []),
                 })
 
@@ -1544,7 +1933,7 @@ def _curate_memory_echoes(
             if can_casual or not config.memory.diary_gate:
                 rows = conn.execute(
                     """
-                    SELECT id, entry_date, ledger, kind, content
+                    SELECT id, entry_date, time_hm, ledger, kind, content
                     FROM diary_entries
                     WHERE entry_date >= ? AND entry_date <= ?
                     ORDER BY CASE WHEN kind = 'wander' THEN 0 ELSE 1 END,
@@ -1556,7 +1945,7 @@ def _curate_memory_echoes(
             else:
                 rows = conn.execute(
                     """
-                    SELECT id, entry_date, ledger, kind, content
+                    SELECT id, entry_date, time_hm, ledger, kind, content
                     FROM diary_entries
                     WHERE ledger = 'public' AND entry_date >= ? AND entry_date <= ?
                     ORDER BY entry_date DESC, id DESC
@@ -1599,9 +1988,20 @@ def _curate_memory_echoes(
                 if i < len(bl):
                     ordered_candidates.append(bl[i])
 
-        for age_days, r in ordered_candidates:
+        local_tz = now_utc.astimezone().tzinfo or dt.timezone.utc
+        for _age_days, r in ordered_candidates:
             body = _clean_snippet(str(r["content"] or ""), 150)
             entry_date = str(r["entry_date"])
+            raw_hm = str(r["time_hm"] or "").strip() if "time_hm" in r.keys() else ""
+            occ_us = 0
+            try:
+                d_obj = dt.date.fromisoformat(entry_date)
+                h_val, m_val = 12, 0
+                if len(raw_hm) >= 5 and raw_hm[2] == ":":
+                    h_val, m_val = int(raw_hm[:2]), int(raw_hm[3:5])
+                occ_us = dt_to_us(dt.datetime(d_obj.year, d_obj.month, d_obj.day, h_val, m_val, tzinfo=local_tz))
+            except (ValueError, TypeError):
+                occ_us = 0
             bg = _search_related_background(
                 config,
                 body,
@@ -1609,15 +2009,17 @@ def _curate_memory_echoes(
                 can_casual=can_casual,
                 limit=2,
             )
-            title = f"{age_days}天前的旧念头：{_clean_snippet(body, 42)}"
+            title = f"旧念头（{entry_date}）：{_clean_snippet(body, 42)}"
             card_id = store.enqueue_impulse(
                 topic_type="memory_echo",
                 title=title,
                 grounding=f"diary:{r['ledger']}:{entry_date}:{r['id']}",
                 context_bundle={
-                    "summary": f"[{entry_date} · {age_days}天前] {body}",
+                    "occurred_at_us": occ_us,
+                    "entry_date": entry_date,
+                    "raw_snippet": body,
+                    "summary": f"[{entry_date}] {body}",
                     "background": bg,
-                    "age_days": age_days,
                     "ledger": str(r["ledger"]),
                 },
                 salience=0.56 if r["kind"] == "wander" else 0.52,
@@ -1673,15 +2075,18 @@ def _curate_open_threads(
         finally:
             con.close()
 
+        p_info = resolve_impulse_persona(config)
+        assistant_split_re = p_info["assistant_split_re"]
+
         # 按 session_id 与 35 分钟静音间隔切分成对话片段
-        clusters: list[list[tuple[int, int, str, str]]] = []
+        clusters: list[list[tuple[int, int, str, str, str]]] = []
         last_sid = ""
         last_ts = 0
         for r in rows:
             raw = str(r["content"] or "").strip()
             if not raw or _META_NOISE_RE.search(raw):
                 continue
-            parts = _ASSISTANT_SPLIT_RE.split(raw, maxsplit=1)
+            parts = assistant_split_re.split(raw, maxsplit=1)
             u_raw = _IMG_WRAP_RE.sub(" ", _USER_PREFIX_RE.sub("", parts[0])).strip()
             a_raw = parts[1].strip() if len(parts) > 1 else ""
             u_clean = _clean_snippet(_CODE_FENCE_RE.sub(" ", u_raw), 100)
@@ -1690,9 +2095,10 @@ def _curate_open_threads(
                 continue
             sid = str(r["session_id"] or "")
             ts = int(r["occurred_at_us"] or 0)
+            client_val = str(r["client"] or "hermes")
             if not clusters or sid != last_sid or (ts - last_ts) >= cluster_gap_us:
                 clusters.append([])
-            clusters[-1].append((int(r["id"]), ts, u_clean, a_clean))
+            clusters[-1].append((int(r["id"]), ts, u_clean, a_clean, client_val))
             last_sid = sid
             last_ts = ts
 
@@ -1703,12 +2109,12 @@ def _curate_open_threads(
             pause_us = now_us - end_ts
             if pause_us < min_pause_us:
                 continue
-            user_total = sum(len(u) for _, _, u, _ in seg)
+            user_total = sum(len(u) for _, _, u, _, _ in seg)
             if user_total < 12:
                 continue
 
             tail = seg[-2:]
-            tail_text = " ".join(f"{u} {a}" for _, _, u, a in tail)
+            tail_text = " ".join(f"{u} {a}" for _, _, u, a, _ in tail)
             if _WORK_CMD_NOISE_RE.search(tail_text):
                 continue
             last_asst = seg[-1][3].rstrip()
@@ -1719,29 +2125,33 @@ def _curate_open_threads(
             if not (has_open_question or has_followup_cue or has_multi_turn):
                 continue
 
-            # 组装清晰的前情小段（最近 2 轮原貌）
-            ts_local = dt.datetime.fromtimestamp(end_ts / 1_000_000).strftime("%H:%M")
-            anchor_user = next((u for _, _, u, _ in reversed(seg) if len(u) >= 8), seg[-1][2] or seg[-1][3])
+            # 组装清晰的前情小段（最近 2 轮原貌，存结构化时间与第二人称角色，绝不预烘焙相对时间词）
+            anchor_user = next((u for _, _, u, _, _ in reversed(seg) if len(u) >= 8), seg[-1][2] or seg[-1][3])
             recap_lines: list[str] = []
-            for _, _, u, a in seg[-2:]:
+            for _, _, u, a, _ in seg[-2:]:
                 if u:
-                    recap_lines.append(f"他说：{u}")
+                    recap_lines.append(f"{p_info['user_chat_pronoun']}说：「{u}」")
                 if a:
-                    recap_lines.append(f"我回：{a}")
+                    recap_lines.append(f"{p_info['self_pronoun']}回：「{a}」")
             recap = "；".join(recap_lines)[:220]
             if has_open_question:
-                angle = "刚才聊到这儿我顺口问了一句，他可能去忙了还没接，过会儿自然续问一句"
+                angle = f"聊到这儿{p_info['self_pronoun']}顺口问了一句，{p_info['user_chat_pronoun']}可能去忙了还没接，自然续问一句"
             elif has_followup_cue:
-                angle = "之前聊到这件事留了后话，过会儿顺口问一句进展或怎么样了"
+                angle = "聊到这件事留了后话，顺口问一句进展或怎么样了"
             else:
-                angle = "刚才这段聊得挺热但停下了，顺着这个话头自然接着聊一句"
+                angle = "这段话头停下了，顺着这个话头自然接着聊一句"
 
             card_id = store.enqueue_impulse(
                 topic_type="open_thread",
                 title=f"没聊完的话头：{_clean_snippet(anchor_user, 38)}",
                 grounding=f"open_thread:{seg[-1][0]}",
                 context_bundle={
-                    "summary": f"[{ts_local} 聊到一半] {recap}",
+                    "occurred_at_us": end_ts,
+                    "source_client": seg[-1][4],
+                    "source_channel_label": "聊天端",
+                    "speaker_role": "dialogue",
+                    "raw_snippet": anchor_user,
+                    "summary": recap,
                     "thread_recap": recap,
                     "background": [],
                     "tone_hint": angle,
@@ -1798,12 +2208,15 @@ def _curate_cross_channel_events(
         finally:
             con.close()
 
+        p_info = resolve_impulse_persona(config)
+        assistant_split_re = p_info["assistant_split_re"]
+
         for r in rows:
             raw_content = str(r["content"] or "").strip()
             if not raw_content or _META_NOISE_RE.search(raw_content):
                 continue
             # 提取用户那半段并剥离代码块噪音
-            user_part = _ASSISTANT_SPLIT_RE.split(raw_content, maxsplit=1)[0]
+            user_part = assistant_split_re.split(raw_content, maxsplit=1)[0]
             user_part = _USER_PREFIX_RE.sub("", user_part).strip()
             user_part = _CODE_FENCE_RE.sub(" [代码片段] ", user_part)
             snippet = _clean_snippet(user_part, 110)
@@ -1816,33 +2229,35 @@ def _curate_cross_channel_events(
 
             is_work = reason == "focused_work"
             if is_work:
-                # 专注工作指令不原样搬到 QQ 闲聊（交由 light_care 轻关心承接）
+                # 专注工作指令不原样搬到日常闲聊（交由 light_care 轻关心承接）
                 continue
             client_name = str(r["client"] or "unknown")
             client_lower = client_name.lower()
-            if client_lower.startswith(("agy", "antigravity", "codex")):
-                scene_label = "刚才在电脑边"
-            elif client_lower.startswith("hermes"):
-                scene_label = "前阵子在另一边"
+            if client_lower.startswith(("agy", "antigravity", "codex", "cursor", "vscode", "opencode")):
+                source_channel_label = "桌面端"
             else:
-                scene_label = "刚聊过"
-            ts_local = dt.datetime.fromtimestamp(int(r["occurred_at_us"]) / 1_000_000).strftime("%m-%d %H:%M")
+                source_channel_label = "另一端"
+            occurred_at_us = int(r["occurred_at_us"] or 0)
             bg = _search_related_background(config, snippet, can_casual=can_casual, limit=1)
 
             card_id = store.enqueue_impulse(
                 topic_type="cross_channel",
-                title=f"{scene_label}聊到的：{_clean_snippet(snippet, 42)}",
+                title=f"在{source_channel_label}聊到的：{_clean_snippet(snippet, 42)}",
                 grounding=f"event:{client_name}:{r['id']}",
                 context_bundle={
-                    "summary": f"[{ts_local} · {scene_label}] 他之前提到：{snippet}",
-                    "background": bg,
+                    "occurred_at_us": occurred_at_us,
                     "source_client": client_name,
+                    "source_channel_label": source_channel_label,
+                    "speaker_role": "user",
+                    "raw_snippet": snippet,
+                    "summary": snippet,
+                    "background": bg,
                     "is_work_context": is_work,
                     "tone_hint": "只在闲下来时顺嘴轻带一句关心，绝不要做成工作汇报或建议清单" if is_work else "顺着这个话题自然聊开",
                 },
                 salience=0.66 if is_work else 0.74,
                 trigger_hint="post_work" if is_work else "any",
-                ttl_hours=18.0 if is_work else 24.0,
+                ttl_hours=18.0 if is_work else 36.0,
                 requires_casual=False,
                 now_utc=now_utc,
             )
@@ -2006,8 +2421,13 @@ def _curate_light_care(
     local_hour = local_now.hour
 
     # 1) 从近期跨端互动或 HOT.md 提取具体惦记（身体/作息/忙完后的状态）
+    p_info = resolve_impulse_persona(config)
+    assistant_split_re = p_info["assistant_split_re"]
     remembered_snippet = ""
     remembered_grounding = ""
+    remembered_occ_us = 0
+    remembered_client = ""
+    remembered_channel_label = ""
     proactive_db = config.proactive_db_path
     if proactive_db.is_file():
         cutoff_us = dt_to_us(now_utc - dt.timedelta(days=5))
@@ -2017,7 +2437,7 @@ def _curate_light_care(
             try:
                 rows = con.execute(
                     """
-                    SELECT id, content FROM events
+                    SELECT id, client, occurred_at_us, content FROM events
                     WHERE event_kind = 'human_turn' AND countable = 1 AND occurred_at_us >= ?
                     ORDER BY occurred_at_us DESC LIMIT 24
                     """,
@@ -2029,13 +2449,21 @@ def _curate_light_care(
                 raw = str(r["content"] or "").strip()
                 if not raw or _META_NOISE_RE.search(raw):
                     continue
-                user_part = _ASSISTANT_SPLIT_RE.split(raw, maxsplit=1)[0]
+                user_part = assistant_split_re.split(raw, maxsplit=1)[0]
                 user_part = _USER_PREFIX_RE.sub("", user_part).strip()
                 user_part = _CODE_FENCE_RE.sub(" ", user_part)
                 snippet = _clean_snippet(user_part, 90)
                 if len(snippet) >= 6 and _CARE_CUE_RE.search(snippet):
                     remembered_snippet = snippet
                     remembered_grounding = f"care:event:{r['id']}"
+                    remembered_occ_us = int(r["occurred_at_us"] or 0)
+                    remembered_client = str(r["client"] or "")
+                    c_low = remembered_client.lower()
+                    remembered_channel_label = (
+                        "桌面端"
+                        if c_low.startswith(("agy", "antigravity", "codex", "cursor", "vscode", "opencode"))
+                        else ""
+                    )
                     break
         except Exception:  # noqa: BLE001
             _LOGGER.debug("curate light_care events scan failed", exc_info=True)
@@ -2054,15 +2482,24 @@ def _curate_light_care(
                 pass
 
     if remembered_snippet:
+        care_bundle: dict[str, Any] = {
+            "summary": remembered_snippet,
+            "background": [],
+            "tone_hint": "像熟人顺嘴惦记一句近况或好点没，温暖具体、绝不写成客服关怀或建议清单",
+        }
+        if remembered_occ_us > 0:
+            care_bundle.update({
+                "occurred_at_us": remembered_occ_us,
+                "source_client": remembered_client,
+                "source_channel_label": remembered_channel_label,
+                "speaker_role": "user",
+                "raw_snippet": remembered_snippet,
+            })
         card_id = store.enqueue_impulse(
             topic_type="light_care",
             title=f"惦记着的事：{_clean_snippet(remembered_snippet, 40)}",
             grounding=remembered_grounding,
-            context_bundle={
-                "summary": f"最近他提到过这件事：{remembered_snippet}",
-                "background": [],
-                "tone_hint": "像熟人顺嘴惦记一句近况或好点没，温暖具体、绝不写成客服关怀或建议清单",
-            },
+            context_bundle=care_bundle,
             salience=0.78,
             trigger_hint="any",
             ttl_hours=36.0,
@@ -2080,10 +2517,10 @@ def _curate_light_care(
         cur_slot = str(rhythm.get("current_slot") or "")
         slot_copy: dict[str, tuple[str, str]] = {
             "morning": ("上午状态轻问候", "刚醒不久或上午刚开始，随口问一句睡醒没、今天精神怎么样，轻巧不查岗。"),
-            "lunch": ("午饭与歇口气", "差不多到他的午饭时段了，顺嘴关心一句吃了没或吃啥了，像熟人随口一问。"),
+            "lunch": ("午饭与歇口气", "差不多到午饭时段了，顺嘴关心一句吃了没或吃啥了，像熟人随口一问。"),
             "afternoon": ("午后犯困轻戳", "下午容易发困走神，轻轻松松问一句这会儿是不是眼皮打架了。"),
-            "dinner": ("晚饭与收工状态", "差不多到他的晚饭时段了，顺嘴关心一句晚饭打算吃啥、今天累不累。"),
-            "late_evening": ("睡前收尾轻关心", "临近他平时的睡点了，极轻地问一句是不是快收尾休息了，别熬太晚，不爹味说教。"),
+            "dinner": ("晚饭与收工状态", "差不多到晚饭时段了，顺嘴关心一句晚饭打算吃啥、今天累不累。"),
+            "late_evening": ("睡前收尾轻关心", "临近你平时的睡点了，极轻地问一句是不是快收尾休息了，别熬太晚，不爹味说教。"),
         }
         if cur_slot in slot_copy:
             slot_title, slot_summary = slot_copy[cur_slot]
@@ -2159,3 +2596,27 @@ def curate_impulses(
             "freeform": freeform_added,
         },
     }
+
+
+def invalidate_impulses_by_retraction(
+    config: AppConfig,
+    *,
+    note_path: str = "",
+    section_key: str = "",
+    old_text: str = "",
+    now_utc: dt.datetime | None = None,
+    store: ImpulseStore | None = None,
+) -> int:
+    """当某条长期记忆小节或笔记被纠正/覆写时，级联作废关联的待发念头卡。"""
+    target_store = store
+    if target_store is None:
+        db_path = config.broker.state_dir / f"{config.memory.profile}_impulse.db"
+        if not db_path.is_file():
+            return 0
+        target_store = ImpulseStore(db_path)
+    return target_store.invalidate_by_retraction(
+        note_path=note_path,
+        section_key=section_key,
+        old_text=old_text,
+        now_utc=now_utc,
+    )

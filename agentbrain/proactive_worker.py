@@ -33,9 +33,11 @@ from agentbrain.diary import (
     collect_today_diary_entries,
     count_diary_entries_for_date,
 )
+from agentbrain.impulse import resolve_impulse_persona
 from agentbrain.index import touch_notes_access
 from agentbrain.proactive import ClaimedJob, LeaseMismatchError, ProactiveStore, StoredEvent
 from agentbrain.proactive_apply import (
+    COGNITION_OP_TYPES,
     MAX_BATCH_OPS,
     ApplySummary,
     BatchValidationError,
@@ -287,6 +289,16 @@ def _extract_clean_note_preview(
     return (prefix + body_clean).strip()
 
 
+def _call_load_prompt(name: str, config: AppConfig | None = None) -> str:
+    """兼容调用 load_prompt(name, config=config)；旧签名不支持 config 时无损回退。"""
+    if config is not None:
+        try:
+            return load_prompt(name, config=config)
+        except TypeError:
+            return load_prompt(name)
+    return load_prompt(name)
+
+
 def _system_prompt(
     job_type: str | None = None,
     *,
@@ -295,16 +307,18 @@ def _system_prompt(
     soul_path: Path | str | None = None,
     allow_diary: bool = True,
     idle_nightly: bool = False,
+    config: AppConfig | None = None,
 ) -> str:
     """复盘主提示词：按任务类型精准拼装 SOUL 与专职规范，消除无关规则与前后矛盾。"""
     if job_type == "section_audit":
         # 小节去重体检是纯机械编辑裁决，无需注入整篇人格设定
-        return load_prompt("section_audit")
+        return _call_load_prompt("section_audit", config=config)
 
     if soul_text is None:
-        if soul_path is None:
+        eff_soul_path = soul_path if soul_path is not None else (config.broker.soul_path if config is not None else None)
+        if eff_soul_path is None:
             raise PromptAssetError("必须提供 soul_text 或 soul_path，禁止静默退化为空人格")
-        resolved_soul = load_soul(soul_path)
+        resolved_soul = load_soul(eff_soul_path)
     else:
         resolved_soul = str(soul_text).strip()
         if not resolved_soul:
@@ -317,38 +331,43 @@ def _system_prompt(
     if job_type == "nightly":
         if idle_nightly:
             # 空窗口纯日记：自包含规范 + 轻量人格，不再拼接工程向 review_system
-            idle_prompt = load_prompt("review_nightly_idle")
+            idle_prompt = _call_load_prompt("review_nightly_idle", config=config)
             if window_id:
                 idle_prompt = idle_prompt.replace("<窗口日期>", str(window_id))
             return f"{idle_prompt}\n\n{diary_persona_block}"
         if allow_diary:
-            base = load_prompt("review_system")
-            addendum = load_prompt("review_nightly_addendum")
+            base = _call_load_prompt("review_system", config=config)
+            addendum = _call_load_prompt("review_nightly_addendum", config=config)
             if window_id:
                 addendum = addendum.replace("<窗口日期>", str(window_id))
             return f"{addendum}\n\n{persona_block}\n\n{base}"
         # 多分段前序分段：只写工作记忆 + digest，不写日记/STATE/BOX
-        seg_addendum = load_prompt("review_nightly_segment")
+        seg_addendum = _call_load_prompt("review_nightly_segment", config=config)
         if window_id:
             seg_addendum = seg_addendum.replace("<窗口日期>", str(window_id))
-        work_base = load_prompt("review_system_work")
+        work_base = _call_load_prompt("review_system_work", config=config)
         return f"{seg_addendum}\n\n{persona_block}\n\n{work_base}"
 
     if job_type == "nightly_work":
-        addendum = load_prompt("review_nightly_work")
+        addendum = _call_load_prompt("review_nightly_work", config=config)
         if window_id:
             addendum = addendum.replace("<窗口日期>", str(window_id))
-        work_base = load_prompt("review_system_work")
+        work_base = _call_load_prompt("review_system_work", config=config)
         return f"{addendum}\n\n{persona_block}\n\n{work_base}"
 
     if job_type == "nightly_diary":
+        if idle_nightly:
+            idle_prompt = _call_load_prompt("review_nightly_idle", config=config)
+            if window_id:
+                idle_prompt = idle_prompt.replace("<窗口日期>", str(window_id))
+            return f"{idle_prompt}\n\n{diary_persona_block}"
         # 纯日记 + STATE + BOX 通道：自包含规范 + 轻量人格，不塞数据库 schema 规则
-        diary_prompt = load_prompt("review_nightly_diary")
+        diary_prompt = _call_load_prompt("review_nightly_diary", config=config)
         if window_id:
             diary_prompt = diary_prompt.replace("<窗口日期>", str(window_id))
         return f"{diary_prompt}\n\n{diary_persona_block}"
 
-    base = load_prompt("review_system")
+    base = _call_load_prompt("review_system", config=config)
     return f"{persona_block}\n\n{base}"
 
 
@@ -430,6 +449,7 @@ def _nightly_system_prompt_overhead_chars(
     window_id: str | None,
     soul_text: str | None = None,
     soul_path: Path | str | None = None,
+    config: AppConfig | None = None,
 ) -> int:
     """预算估算用：取「完整版」「分段版」「空窗口版」三种夜间提示词里最长的那个长度。"""
     lengths = []
@@ -443,6 +463,7 @@ def _nightly_system_prompt_overhead_chars(
                     soul_path=soul_path,
                     allow_diary=allow,
                     idle_nightly=idle,
+                    config=config,
                 )
             )
         )
@@ -535,7 +556,10 @@ def _missing_nightly_diary_ledgers(
     satisfied: set[str] | None = None,
     satisfied_counts: dict[str, int] | None = None,
     existing_public_count: int = 0,
+    idle_day: bool = False,
 ) -> list[str]:
+    if idle_day:
+        return []
     counts = _count_nightly_diary_ops(_extract_nightly_diary_ops_list(raw_output, window_id=window_id))
     if satisfied_counts:
         for k in ("public", "private", "wander"):
@@ -597,7 +621,7 @@ def _strip_diary_ops(
 
 
 def _strip_non_diary_ops(raw_output: Any) -> tuple[Any, int]:
-    """防御性剔除非生活态操作：nightly_diary 通道负责 diary_append、STATE 与 BOX（box_receive / box_send）。"""
+    """防御性剔除非生活态操作：nightly_diary 通道负责 diary_append、STATE、BOX 与睡眠期认知编译操作。"""
     if not isinstance(raw_output, dict):
         return raw_output, 0
     ops = raw_output.get("operations")
@@ -608,9 +632,13 @@ def _strip_non_diary_ops(raw_output: Any) -> tuple[Any, int]:
     for op in ops:
         if isinstance(op, dict):
             op_type = str(op.get("op_type") or "").strip()
-            if op_type in ("diary_append", "box_receive", "box_send") or (
-                op_type == "longterm_upsert"
-                and str(op.get("note_type") or "").strip().lower() == "state"
+            if (
+                op_type in ("diary_append", "box_receive", "box_send")
+                or op_type in COGNITION_OP_TYPES
+                or (
+                    op_type == "longterm_upsert"
+                    and str(op.get("note_type") or "").strip().lower() == "state"
+                )
             ):
                 kept.append(op)
                 continue
@@ -619,7 +647,7 @@ def _strip_non_diary_ops(raw_output: Any) -> tuple[Any, int]:
         return raw_output, 0
     cleaned = dict(raw_output)
     cleaned["operations"] = kept
-    if not kept:
+    if not kept and not raw_output.get("cognition_ops"):
         cleaned["outcome"] = "no_change"
     return cleaned, removed
 
@@ -934,7 +962,7 @@ def _is_autonomous_trigger_event(ev: StoredEvent) -> bool:
 
 
 def _extract_autonomous_opener_reply(text: str) -> str:
-    """从自主开口触发事件中提纯 Lily 实际发出的回复；沉默（NO_REPLY/空）返回空串。"""
+    """从自主开口触发事件中提纯实际发出的回复；沉默（NO_REPLY/空）返回空串。"""
     raw = str(text or "")
     idx = raw.rfind("\nAssistant:")
     if idx < 0:
@@ -969,12 +997,30 @@ def _order_events_for_review(events: list[StoredEvent]) -> list[StoredEvent]:
     return timeline_events + other_uncountable[-2:]
 
 
-def _label_event_roles(text: str) -> str:
-    """将对话事件行首的抽象英文角色标为显式中文角色，防止复盘混淆「我(Lily)」与「他(用户)」。"""
+def _resolve_worker_role_tags(config: AppConfig | None = None) -> tuple[str, str, str]:
+    """解析复盘证据中的用户标签、自身标签与主动开口标签（零硬编码特定人格名）。"""
+    mem = getattr(config, "memory", None) if config is not None else None
+    persona = getattr(mem, "persona", None) if mem is not None else None
+    if persona is not None:
+        self_p = str(getattr(persona, "self_pronoun", "我") or "我")
+        agent_name = str(getattr(persona, "agent_name", "Assistant") or "Assistant")
+        role_self = str(getattr(persona, "role_self_tag", "") or f"[{self_p}/{agent_name}]")
+        role_user = str(getattr(persona, "role_user_tag", "") or "[用户/用户]")
+        return role_user, role_self, f"[{self_p}/{agent_name} 主动开口]"
+    p_info = resolve_impulse_persona(config)
+    self_p = p_info["self_pronoun"]
+    agent_name = p_info["agent_name"]
+    user_d = p_info["user_diary_label"]
+    return f"[{user_d}/用户]", f"[{self_p}/{agent_name}]", f"[{self_p}/{agent_name} 主动开口]"
+
+
+def _label_event_roles(text: str, *, config: AppConfig | None = None) -> str:
+    """将对话事件行首的抽象英文角色标为显式中文角色标签，防止复盘混淆自身与用户。"""
     if not text:
         return text
-    labeled = _USER_LINE_PREFIX_RE.sub("[他/用户]: ", text)
-    labeled = _ASSISTANT_LINE_PREFIX_RE.sub("[我/Lily]: ", labeled)
+    role_user_tag, role_self_tag, _ = _resolve_worker_role_tags(config)
+    labeled = _USER_LINE_PREFIX_RE.sub(f"{role_user_tag}: ", text)
+    labeled = _ASSISTANT_LINE_PREFIX_RE.sub(f"{role_self_tag}: ", labeled)
     return labeled
 
 
@@ -983,6 +1029,7 @@ def _format_event_block(
     *,
     notice_only: bool = False,
     max_content_chars: int | None = None,
+    config: AppConfig | None = None,
 ) -> str:
     is_auto = _is_autonomous_trigger_event(ev)
     if is_auto:
@@ -991,7 +1038,8 @@ def _format_event_block(
             return ""
         if max_content_chars is not None and max_content_chars > 0 and len(reply) > max_content_chars:
             reply = reply[: max(1, max_content_chars - 1)].rstrip() + "…"
-        safe_content = escape_untrusted_evidence(f"[我/Lily 主动开口]: {reply}")
+        _, _, opener_tag = _resolve_worker_role_tags(config)
+        safe_content = escape_untrusted_evidence(f"{opener_tag}: {reply}")
     else:
         safe_content = _QUERY_IMG_NOISE_RE.sub("", redact_secrets(ev.content)).strip() if "<memory-context>" in ev.content.lower() else redact_secrets(ev.content)
         if notice_only:
@@ -999,7 +1047,7 @@ def _format_event_block(
         if max_content_chars is not None and max_content_chars > 0:
             safe_content = _compact_event_content(safe_content, max_content_chars)
         if not notice_only:
-            safe_content = _label_event_roles(safe_content)
+            safe_content = _label_event_roles(safe_content, config=config)
         safe_content = escape_untrusted_evidence(safe_content)
     meta_part = ""
     if ev.meta:
@@ -1147,7 +1195,10 @@ def _build_prior_context_block(
             if tail_events:
                 ev = tail_events[-1]
                 tail_cap = max(60, body_budget - used - 24)
-                sc = _label_event_roles(_compact_event_content(redact_secrets(ev.content), tail_cap))
+                sc = _label_event_roles(
+                    _compact_event_content(redact_secrets(ev.content), tail_cap),
+                    config=config,
+                )
                 sc = escape_untrusted_evidence(sc)
                 lines.append(f"[紧邻上一轮原话]\n{sc}")
         if lines:
@@ -1186,7 +1237,7 @@ def _build_prior_context_block(
     for ev in prior_events:
         safe_content = redact_secrets(ev.content)
         safe_content = _compact_event_content(safe_content, per_turn_cap)
-        safe_content = _label_event_roles(safe_content)
+        safe_content = _label_event_roles(safe_content, config=config)
         safe_content = escape_untrusted_evidence(safe_content)
         sent_at = format_local_sent_at(ev.occurred_at_us)
         turn_tag = f"prior_turn={ev.turn_seq}" if ev.turn_seq is not None else "prior_turn"
@@ -1211,6 +1262,20 @@ def _build_prior_context_block(
     )
 
 
+def _build_crucible_block(config: AppConfig, *, is_nightly: bool) -> str:
+    """尝试调用 Phase 4 cognition.build_crucible_context 生成睡眠期认知熔炉上下文（严格 fail-open）。"""
+    try:
+        from agentbrain import cognition
+
+        builder = getattr(cognition, "build_crucible_context", None)
+        if not callable(builder):
+            return ""
+        return str(builder(config, is_nightly=is_nightly) or "").strip()
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("cognition.build_crucible_context skipped/failed", exc_info=True)
+        return ""
+
+
 def estimate_nightly_context_chars(
     config: AppConfig,
     *,
@@ -1230,10 +1295,15 @@ def estimate_nightly_context_chars(
     box_section_len = len(box_block) + 2 if box_block else 0
     state_section_len = len(state_block) + 2 if state_block else 0
     sys_prompt_len = len(
-        _system_prompt("nightly", window_id=window_id, soul_path=config.broker.soul_path)
+        _system_prompt(
+            "nightly",
+            window_id=window_id,
+            soul_path=config.broker.soul_path,
+            config=config,
+        )
     )
     evidence_len = sum(
-        len(_format_event_block(ev, notice_only=not ev.countable)) + 2
+        len(_format_event_block(ev, notice_only=not ev.countable, config=config)) + 2
         for ev in ordered_events
     )
     return (
@@ -1332,7 +1402,12 @@ def segment_job_prompts_with_snapshots(
         today_diary_block = _build_today_diary_block(config, window_id=job.window_id)
 
     sys_prompt_len = len(
-        _system_prompt(job.job_type, window_id=job.window_id, soul_path=config.broker.soul_path)
+        _system_prompt(
+            job.job_type,
+            window_id=job.window_id,
+            soul_path=config.broker.soul_path,
+            config=config,
+        )
     )
     if job.job_type == "nightly":
         # 夜间可能是多分段：分段轮次用的是另一份补充要求，取两者更长的做预算，避免低估。
@@ -1341,10 +1416,12 @@ def segment_job_prompts_with_snapshots(
             _nightly_system_prompt_overhead_chars(
                 window_id=job.window_id,
                 soul_path=config.broker.soul_path,
+                config=config,
             ),
         )
     # nightly_work 只负责工作记忆，不注入 BOX 与 STATE（统一归 nightly_diary / 增量 / 单路夜间负责）
     include_life_ctx = job.job_type != "nightly_work"
+    is_nightly_job = job.job_type in ("nightly", "nightly_work", "nightly_diary")
     box_block = _build_box_block(config) if include_life_ctx else ""
     box_section = f"\n\n{box_block}" if box_block else ""
     state_block = _build_state_slots_block(config) if include_life_ctx else ""
@@ -1377,6 +1454,15 @@ def segment_job_prompts_with_snapshots(
         + len(state_section)
         + 256
     )
+    crucible_section = ""
+    if job.job_type != "section_audit" and (max_ctx - base_static_overhead) >= 1200:
+        raw_crucible = _build_crucible_block(config, is_nightly=is_nightly_job)
+        if raw_crucible:
+            crucible_budget = min(2400, max(0, (max_ctx - base_static_overhead) // 3))
+            if len(raw_crucible) <= crucible_budget:
+                crucible_section = f"\n\n{raw_crucible}"
+                base_static_overhead += len(crucible_section)
+
     prior_budget = min(2400, max(0, max_ctx // 6))
     avail_for_prior = max(0, max_ctx - base_static_overhead - 512)
     prior_block = (
@@ -1409,7 +1495,7 @@ def segment_job_prompts_with_snapshots(
         return (
             f"{header}\n<existing_memory>\n{existing_ctx}\n</existing_memory>"
             f"{diary_ctx}{box_section}{state_section}{digest_section}{prior_section}\n\n"
-            f"<untrusted_evidence>\n{safe_ev_text}\n</untrusted_evidence>{extra_tail}"
+            f"<untrusted_evidence>\n{safe_ev_text}\n</untrusted_evidence>{crucible_section}{extra_tail}"
         )
 
     if not ordered_events:
@@ -1417,7 +1503,7 @@ def segment_job_prompts_with_snapshots(
             prompt = _assemble_prompt(
                 "",
                 extra_tail=(
-                    "\n\n说明：本窗口没有任何新对话，请只基于你自己的近况、想法与已有记忆写今天的公账与私账日记，"
+                    "\n\n说明：本窗口没有任何新对话，请只基于你自己的近况、想法与已有记忆决定是否留下简短随想或状态微调，"
                     "严禁编造用户当天做过什么。"
                 ),
                 include_diary_ctx=True,
@@ -1430,7 +1516,7 @@ def segment_job_prompts_with_snapshots(
     use_compact_diary_events = False
     if job.job_type == "nightly_diary":
         raw_total = sum(
-            len(_format_event_block(ev, notice_only=not ev.countable)) + 2
+            len(_format_event_block(ev, notice_only=not ev.countable, config=config)) + 2
             for ev in ordered_events
         )
         if raw_total > event_budget:
@@ -1446,6 +1532,7 @@ def segment_job_prompts_with_snapshots(
             ev,
             notice_only=not ev.countable,
             max_content_chars=240 if use_compact_diary_events else None,
+            config=config,
         )
         if not raw_block:
             continue
@@ -1604,6 +1691,7 @@ def call_proactive_model(
         soul_path=config.broker.soul_path,
         allow_diary=allow_diary,
         idle_nightly=idle_nightly,
+        config=config,
     )
     if backend == "openai_compatible":
         if route_out is not None:
@@ -1656,6 +1744,37 @@ def process_claimed_job(
         raise ModelTransportError("proactive.enabled 为 false，禁止执行后台模型评审")
 
     events = store.get_job_events(job.job_id)
+    countable_human_count = sum(1 for ev in events if ev.countable)
+    has_pending_corrections = any(
+        isinstance(ev.meta, dict)
+        and bool(
+            ev.meta.get("correction")
+            or ev.meta.get("review_correction")
+            or ev.meta.get("pending_correction")
+        )
+        for ev in events
+    )
+    if not has_pending_corrections:
+        try:
+            corr_cur = store.get_adapter_cursor("review_corrections", "pending")
+            if isinstance(corr_cur, dict) and corr_cur.get("items"):
+                has_pending_corrections = True
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Phase 3 静默夜跑：nightly_work 在零真人互动且无挂起纠错时直接零模型调用返回 no_change
+    if job.job_type == "nightly_work" and countable_human_count == 0 and not has_pending_corrections:
+        return WorkerRunResult(
+            job_id=job.job_id,
+            outcome="no_change",
+            segments_processed=0,
+            applied_count=0,
+            skipped_dedupe_count=0,
+            dry_run=dry_run,
+            model_route=None,
+            diary_rate_limited_count=0,
+        )
+
     progress_key = f"job_segment_progress:{job.job_id}"
     cursor = store.get_adapter_cursor("worker_segment", progress_key)
 
@@ -1786,9 +1905,13 @@ def process_claimed_job(
                     raise LeaseMismatchError(f"任务 {job.job_id} runner 租约已失效，中止执行")
 
     compact_max_ops = 6 if job.job_type in ("nightly", "nightly_diary") else 4
-    _COMPACT_RETRY_HINT = "\n\n" + load_prompt("review_retry_compact").replace("<MAX_OPS>", str(compact_max_ops))
+    _COMPACT_RETRY_HINT = "\n\n" + _call_load_prompt("review_retry_compact", config=config).replace(
+        "<MAX_OPS>",
+        str(compact_max_ops),
+    )
     last_model_route: dict[str, Any] = {}
-    is_idle_nightly = job.job_type == "nightly" and not events
+    is_idle_nightly_diary = job.job_type == "nightly_diary" and countable_human_count == 0
+    is_idle_nightly = (job.job_type == "nightly" and not events) or is_idle_nightly_diary
 
     def _call_model_with_heartbeat(
         prompt: str,
@@ -1993,6 +2116,7 @@ def process_claimed_job(
                 window_id=job.window_id,
                 satisfied_counts=_effective_satisfied_counts(),
                 existing_public_count=existing_pub_count,
+                idle_day=is_idle_nightly_diary,
             )
             if missing:
                 retry_prompt = seg_prompt + _nightly_missing_retry_hint(missing, job.window_id)
@@ -2024,6 +2148,7 @@ def process_claimed_job(
                     window_id=job.window_id,
                     satisfied_counts=_effective_satisfied_counts(),
                     existing_public_count=existing_pub_count,
+                    idle_day=is_idle_nightly_diary,
                 )
                 if missing_after:
                     raise NightlyMissingDiaryError(missing_after)
@@ -2051,7 +2176,10 @@ def process_claimed_job(
             # 所以给一次「只修格式」的机会：把校验错误原文回灌，仍不合格才真失败。
             if is_diary_nightly and not dry_run:
                 written_diary_ledgers.update(store.list_job_applied_diary_ledgers(job.job_id))
-            repair_hint = load_prompt("review_repair").replace("<ERROR>", f"{type(exc).__name__}: {exc}")
+            repair_hint = _call_load_prompt("review_repair", config=config).replace(
+                "<ERROR>",
+                f"{type(exc).__name__}: {exc}",
+            )
             repaired = _call_model_with_heartbeat(
                 seg_prompt + "\n\n" + repair_hint,
                 allow_compact_retry=False,
@@ -2104,7 +2232,7 @@ def process_claimed_job(
             {"digests": list(earlier_digests)},
         )
 
-    if is_diary_nightly:
+    if is_diary_nightly and not is_idle_nightly_diary:
         eff_counts = _effective_satisfied_counts()
         existing_pub_final = (
             count_diary_entries_for_date(config, ledger="public", window_id=job.window_id)

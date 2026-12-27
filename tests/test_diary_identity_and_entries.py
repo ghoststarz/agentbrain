@@ -74,7 +74,7 @@ def _make_cfg(
 # ---------------------------------------------------------------------------
 
 
-def test_s1_prompt_assets_no_memory_writer_and_identity_order() -> None:
+def test_s1_prompt_assets_no_memory_writer_and_identity_order(tmp_path: Path) -> None:
     prompt = _system_prompt("nightly", window_id="2026-11-20", soul_text="SOUL-PROBE")
     assert "你是记忆写入器" not in prompt
     assert "记忆写入器" not in prompt
@@ -83,8 +83,13 @@ def test_s1_prompt_assets_no_memory_writer_and_identity_order() -> None:
     persona_pos = prompt.index("SOUL-PROBE")
     review_sys_pos = prompt.index(review_system_text)
     assert persona_pos < review_sys_pos
-    assert "你是 Lily 本人" in review_system_text
-    assert "日记里「我」永远是 Lily" in review_system_text
+    assert "你是 Assistant 本人" in review_system_text
+    assert "日记里「我」永远是 Assistant" in review_system_text
+
+    cfg = _make_cfg(tmp_path)
+    lily_review_sys = load_prompt("review_system", config=cfg)
+    assert "你是 Lily 本人" in lily_review_sys
+    assert "日记里「我」永远是 Lily" in lily_review_sys
 
     for name in (
         "review_system",
@@ -95,7 +100,8 @@ def test_s1_prompt_assets_no_memory_writer_and_identity_order() -> None:
     ):
         text = load_prompt(name)
         assert "记忆写入器" not in text, f"{name} 不应出现「记忆写入器」"
-        assert "Lily" in text.splitlines()[0], f"{name} 首行应声明 Lily 身份"
+        assert "Assistant" in text.splitlines()[0], f"{name} 默认首行应声明中性 Assistant 身份"
+        assert "Lily" in load_prompt(name, config=cfg).splitlines()[0], f"{name} 配置 lily 后首行应声明 Lily 身份"
 
     names = list_prompts()
     assert "review_nightly_work" in names

@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from agentbrain.config import AppConfig
+from agentbrain.config import AppConfig, PersonaConfig
 from agentbrain.handoff import list_open_handoffs
 from agentbrain.index import connect_db
 
@@ -77,10 +77,36 @@ _TARGET_SHORT_NAMES = {
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 _DEPRECATED_LINE_RE = re.compile(r"(?m)^\s*>\s*已废止[^\n]*\n?")
 
-PERSPECTIVE_ANCHOR = (
-    "> 视角锚定：下方记忆均由我（Lily）以第一人称记下，文中的「他 / 用户」即此刻正在和我对话的「你」。"
-    "对话时一律自称「我」、称对方「你」，绝不把我自己称作「她」，也绝不把眼前的「你」称作「他」。"
-)
+def build_perspective_anchor(persona: PersonaConfig | None = None) -> str:
+    """按 PersonaConfig 动态生成跨端视角锚定提示；persona.enabled=False 时返回空串。"""
+    eff = persona if isinstance(persona, PersonaConfig) else PersonaConfig(
+        enabled=True,
+        agent_name="Assistant",
+        user_diary_label="用户",
+        forbidden_self_pronouns=(),
+    )
+    if not eff.enabled:
+        return ""
+    self_p = eff.self_pronoun or "我"
+    name = eff.agent_name or "Assistant"
+    chat_p = eff.user_chat_pronoun or "你"
+    diary_l = eff.user_diary_label or "用户"
+    label_ref = f"「{diary_l} / 用户」" if diary_l != "用户" else "「用户」"
+    head = (
+        f"> 视角锚定：下方记忆均由{self_p}（{name}）以第一人称记下，"
+        f"文中的{label_ref}即此刻正在和{self_p}对话的「{chat_p}」。"
+    )
+    clauses = [f"对话时一律自称「{self_p}」、称对方「{chat_p}」"]
+    if eff.forbidden_self_pronouns:
+        forb = " / ".join(eff.forbidden_self_pronouns)
+        clauses.append(f"绝不把{self_p}自己称作「{forb}」")
+    if diary_l != chat_p and diary_l != "用户":
+        prefix = "也" if eff.forbidden_self_pronouns else ""
+        clauses.append(f"{prefix}绝不把眼前的「{chat_p}」称作「{diary_l}」")
+    return head + "，".join(clauses) + "。"
+
+
+PERSPECTIVE_ANCHOR = build_perspective_anchor()
 
 
 def _identity_intro(markdown: str, target: str) -> str:
@@ -294,7 +320,7 @@ def render_boot(config: AppConfig, target: str = "codex") -> dict[str, Any]:
         state_text = read_state_excerpt(config, max_chars=state_budget)
         if state_text:
             state_updated = read_state_updated_date(config)
-        perspective_line = PERSPECTIVE_ANCHOR
+        perspective_line = build_perspective_anchor(getattr(config.memory, "persona", None))
 
     open_tasks = list_open_handoffs(config, limit=3)
     if open_tasks:

@@ -78,7 +78,7 @@ def _make_env(tmp_path: Path) -> tuple[AppConfig, Path, str]:
         "20_LongTerm/Decisions/ADR-13-记忆结构与目录契约.md",
         "20_LongTerm/Projects/PROJ-02-Galaxy Attacker.md",
         "20_LongTerm/MOC/MOC-记忆系统索引.md",
-        "20_LongTerm/Entities/Lily.md",
+        "20_LongTerm/Entities/COGNITION.md",
         "20_LongTerm/Entities/STATE.md",
         "20_LongTerm/Entities/BOX.md",
         "20_LongTerm/Projects/_Overview.md",
@@ -90,6 +90,10 @@ def _make_env(tmp_path: Path) -> tuple[AppConfig, Path, str]:
 )
 def test_valid_filenames_pass_guard(rel_path: str) -> None:
     validate_longterm_filename(rel_path)
+
+
+def test_profile_persona_entity_whitelist_passes_guard() -> None:
+    validate_longterm_filename("20_LongTerm/Entities/Lily.md", config=MemoryConfig(profile="lily"))
 
 
 @pytest.mark.parametrize(

@@ -33,8 +33,21 @@ _DEFAULT_LUNCH = 12.2
 _DEFAULT_DINNER = 18.5
 _DEFAULT_SLEEP = 23.5
 
-_USER_PREFIX_RE = re.compile(r"^(?:User:|\[他/用户\]:)\s*", re.IGNORECASE)
-_ASSISTANT_SPLIT_RE = re.compile(r"\n(?:Assistant:|\[我/Lily\]:)", re.IGNORECASE)
+_USER_PREFIX_RE = re.compile(r"^(?:User:|\[[^\]:\n]+/用户\]:)\s*", re.IGNORECASE)
+_ASSISTANT_SPLIT_RE = re.compile(r"\n(?:Assistant:|\[我/[^\]:\n]+\]:)", re.IGNORECASE)
+
+
+def _assistant_split_re_for_config(config: AppConfig | None = None) -> re.Pattern[str]:
+    if config is None:
+        return _ASSISTANT_SPLIT_RE
+    persona = getattr(getattr(config, "memory", None), "persona", None)
+    self_p = str(getattr(persona, "self_pronoun", "我") or "我").strip()
+    if not self_p or self_p == "我":
+        return _ASSISTANT_SPLIT_RE
+    return re.compile(
+        rf"\n(?:Assistant:|\[(?:我|{re.escape(self_p)})/[^\]:\n]+\]:)",
+        re.IGNORECASE,
+    )
 _META_NOISE_RE = re.compile(r"\[内部触发|NO_REPLY|ticker|触发器", re.IGNORECASE)
 
 # 汉字数字到小时的轻量映射
@@ -319,13 +332,14 @@ def _collect_rhythm_events(
             ).fetchall()
         finally:
             con.close()
+        split_re = _assistant_split_re_for_config(config)
         for r in rows:
             ts_us = int(r["occurred_at_us"] or 0)
             if ts_us <= 0:
                 continue
             local_dt = dt.datetime.fromtimestamp(ts_us / 1_000_000, tz=dt.timezone.utc).astimezone()
             raw = str(r["content"] or "")
-            user_part = _ASSISTANT_SPLIT_RE.split(raw, maxsplit=1)[0]
+            user_part = split_re.split(raw, maxsplit=1)[0]
             user_part = _USER_PREFIX_RE.sub("", user_part).strip()
             out.append((local_dt, user_part[:300]))
     except Exception:  # noqa: BLE001

@@ -82,6 +82,7 @@ class ProactiveRunner:
         self._last_ide_scan_utc: dt.datetime | None = None
         self._last_impulse_curate_utc: dt.datetime | None = None
         self._last_web_explore_utc: dt.datetime | None = None
+        self._last_homeostasis_day: str | None = None
         self._last_heartbeat_log_utc: dt.datetime | None = None
         self._idle_cycles_since_log: int = 0
         self.last_ide_report: IdeScanReport | None = None
@@ -266,7 +267,7 @@ class ProactiveRunner:
                 self._last_impulse_curate_utc = now_curate_utc
             except Exception:
                 pass
-        # 后台静默全球网页漫游（每 2 小时最多试一次，受 explore_daily_cap 每日硬顶保护）
+        # 后台静默全球网页漫游与 EIG 受控研习（每 2 小时最多试一次，受 explore_daily_cap 与 30 分钟真人工作退避保护）
         if (
             self.config.memory.impulse.explore_enabled
             and (
@@ -279,6 +280,24 @@ class ProactiveRunner:
 
                 run_web_exploration(self.config, now_utc=now_curate_utc)
                 self._last_web_explore_utc = now_curate_utc
+            except Exception:
+                pass
+        # SERA 突触稳态维护与过期假设自动退役（每个本地自然日严格至多执行 1 次，跨进程重启幂等）
+        local_day_iso = now_curate_utc.astimezone().date().isoformat()
+        if self._last_homeostasis_day != local_day_iso:
+            try:
+                prev_cursor = store.get_adapter_cursor("cognition", "homeostasis")
+                prev_day = str((prev_cursor or {}).get("last_day") or "")
+                if prev_day != local_day_iso:
+                    from agentbrain.cognition import run_nightly_homeostasis
+
+                    run_nightly_homeostasis(self.config, now_utc=now_curate_utc)
+                    store.set_adapter_cursor(
+                        "cognition",
+                        "homeostasis",
+                        {"last_day": local_day_iso, "updated_at_utc": now_curate_utc.isoformat()},
+                    )
+                self._last_homeostasis_day = local_day_iso
             except Exception:
                 pass
         self._persist_runner_status(store)

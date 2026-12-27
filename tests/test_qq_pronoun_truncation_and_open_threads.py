@@ -74,7 +74,7 @@ def _ev(row_id: int, ts_us: int, content: str, *, countable: bool = True, kind: 
     )
 
 
-def test_autonomous_opener_purified_and_ordered_chronologically() -> None:
+def test_autonomous_opener_purified_and_ordered_chronologically(tmp_path: Path) -> None:
     # 模拟超过 700 字的 [内部触发] 提示词 + 私账摘录，真正回复在最后
     long_prompt = (
         "User: [内部触发 · 非用户消息 · 12-24 周四 14:04]\n"
@@ -90,10 +90,14 @@ def test_autonomous_opener_purified_and_ordered_chronologically() -> None:
     ordered = _order_events_for_review([e_reply, e_silent, e_opener])
     assert [e.row_id for e in ordered] == [1, 3]
 
-    block = _format_event_block(e_opener, notice_only=True)
-    assert "[我/Lily 主动开口]: 其实挺不喜欢那种开口就“在吗”的消息，像拿手指戳人。" in block
-    assert "私账摘录" not in block
-    assert "User:" not in block
+    block_default = _format_event_block(e_opener, notice_only=True)
+    assert "[我/Assistant 主动开口]: 其实挺不喜欢那种开口就“在吗”的消息，像拿手指戳人。" in block_default
+    assert "私账摘录" not in block_default
+    assert "User:" not in block_default
+
+    cfg = _make_cfg(tmp_path)
+    block_lily = _format_event_block(e_opener, notice_only=True, config=cfg)
+    assert "[我/Lily 主动开口]: 其实挺不喜欢那种开口就“在吗”的消息，像拿手指戳人。" in block_lily
     assert _format_event_block(e_silent, notice_only=True) == ""
     assert _is_autonomous_opener_turn("[内部触发] hi", "其实挺不喜欢") is True
     assert _is_autonomous_opener_turn("[内部触发] hi", "NO_REPLY") is False

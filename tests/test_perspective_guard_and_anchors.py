@@ -17,7 +17,7 @@ from agentbrain.proactive_apply import (
 )
 from agentbrain.proactive_clock import ManualClock
 from agentbrain.proactive_worker import _format_event_block, _label_event_roles
-from agentbrain.render import PERSPECTIVE_ANCHOR, render_boot
+from agentbrain.render import PERSPECTIVE_ANCHOR, build_perspective_anchor, render_boot
 from agentbrain.server import BrokerService
 
 
@@ -74,13 +74,18 @@ def _make_event(event_id: str, content: str) -> StoredEvent:
     )
 
 
-def test_label_event_roles_rewrites_user_and_assistant_prefixes() -> None:
+def test_label_event_roles_rewrites_user_and_assistant_prefixes(tmp_path: Path) -> None:
     raw = "User: 你帮我看看这个问题\nAssistant: 好，我马上查。\n中间一行 User: 不动"
-    labeled = _label_event_roles(raw)
+    neutral_labeled = _label_event_roles(raw)
+    assert "[我/Assistant]: 好，我马上查。" in neutral_labeled
+    assert "中间一行 User: 不动" in neutral_labeled
+
+    cfg = _make_cfg(tmp_path)
+    labeled = _label_event_roles(raw, config=cfg)
     assert labeled.startswith("[他/用户]: 你帮我看看这个问题\n[我/Lily]: 好，我马上查。")
     assert "中间一行 User: 不动" in labeled
 
-    block = _format_event_block(_make_event("ev-1", "User: 今天有点累\nAssistant: 辛苦啦"))
+    block = _format_event_block(_make_event("ev-1", "User: 今天有点累\nAssistant: 辛苦啦"), config=cfg)
     assert "[他/用户]: 今天有点累" in block
     assert "[我/Lily]: 辛苦啦" in block
 
@@ -162,8 +167,9 @@ def test_validate_and_apply_batch_rejects_third_person_lily_in_diary_and_state(t
 
 def test_render_boot_and_persona_context_include_perspective_anchor(tmp_path: Path) -> None:
     cfg = _make_cfg(tmp_path)
+    assert PERSPECTIVE_ANCHOR.startswith("> 视角锚定：")
     agy_boot = render_boot(cfg, target="antigravity")
-    assert PERSPECTIVE_ANCHOR in agy_boot["text"]
+    assert build_perspective_anchor(cfg.memory.persona) in agy_boot["text"]
 
     hermes_boot = render_boot(cfg, target="hermes")
     assert hermes_boot["chars"] <= 450

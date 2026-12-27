@@ -52,7 +52,7 @@ def resolve_hermes_root(cfg: ProactiveConfig) -> Path:
 def resolve_hermes_profile_home(config: AppConfig) -> tuple[str, Path]:
     """解析隔离的 Hermes profile 名称及其 HERMES_HOME 目录。"""
     cfg = config.memory.proactive
-    profile = (cfg.hermes_profile.strip() or config.memory.profile.strip() or "lily")
+    profile = (cfg.hermes_profile.strip() or config.memory.profile.strip() or "default")
     if "/" in profile or "\\" in profile or ".." in profile or "\x00" in profile:
         raise HermesBridgeError(f"非法的 Hermes profile 名称: {profile!r}")
     root = resolve_hermes_root(cfg)
