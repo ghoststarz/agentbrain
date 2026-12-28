@@ -67,10 +67,15 @@ MAX_TRAJECTORY_LINES = 2
 OJA_ROW_CAP = 1.50
 HYPOTHESIS_STAGE_CAP = 0.65
 
-# 6 字窗口否定前缀守卫（拦截「还没想好定稿」「不到定稿」等假阳性触发）
+# 6 字窗口否定前缀守卫（拦截「还没想好定稿」「不到定稿」「没拍个板」等假阳性触发）
 _NEGATION_PREFIX_RE = re.compile(
     r"(?:还没|尚未|不是|不到|并非|别急着|先不|没到|不想|不要)[^，。！？,.!?]{0,4}$"
+    r"|没[^，。！？,.!?]{0,2}$"
 )
+
+# 2–4 字中文 cue 的口语轻量夹字（拍板 ↔ 拍个板 / 定下来 ↔ 定了下来）
+_LIGHT_CUE_GAP = r"(?:一下|个|下|了|着|一)?"
+_CUE_PATTERN_CACHE: dict[str, re.Pattern[str] | None] = {}
 
 # 显式恢复挂起域语境的口语线索
 _RESUME_CUE_RE = re.compile(
@@ -142,8 +147,23 @@ _EXPLORE_BULLET_RE = re.compile(r"^-\s*\*\*\[(?P<hm>[^\]]+)\]\s*(?P<title>.+?)\*
 # ── 1. 基础守卫、路径解析与否定前缀匹配 ─────────────────────────────────────────
 
 
+def _colloquial_cue_pattern(cue: str) -> re.Pattern[str] | None:
+    """为 2–4 字纯中文 cue 生成允许字间夹入 1 个轻量助词/量词的正则。"""
+    if cue in _CUE_PATTERN_CACHE:
+        return _CUE_PATTERN_CACHE[cue]
+    pat: re.Pattern[str] | None = None
+    if 2 <= len(cue) <= 4 and all("\u4e00" <= ch <= "\u9fff" for ch in cue):
+        pat = re.compile(_LIGHT_CUE_GAP.join(re.escape(ch) for ch in cue))
+    _CUE_PATTERN_CACHE[cue] = pat
+    return pat
+
+
 def has_unnegated_cue(text_lower: str, cue: str) -> bool:
-    """检查 cue 是否在文本中以非否定姿态出现（6 字符前向否定窗口守卫）。"""
+    """检查 cue 是否在文本中以非否定姿态出现（6 字符前向否定窗口守卫）。
+
+    2–4 字纯中文 cue 额外支持轻度口语夹字（「拍板」↔「拍个板」「定下来」↔「定了下来」）；
+    否定前缀始终映射回原句命中起点，防止「没拍个板」借归一化绕过守卫。
+    """
     c = str(cue or "").strip().lower()
     if not c:
         return False
@@ -151,11 +171,18 @@ def has_unnegated_cue(text_lower: str, cue: str) -> bool:
     while True:
         idx = text_lower.find(c, start)
         if idx < 0:
-            return False
+            break
         prefix = text_lower[max(0, idx - 6) : idx]
         if not _NEGATION_PREFIX_RE.search(prefix):
             return True
         start = idx + len(c)
+    pat = _colloquial_cue_pattern(c)
+    if pat is not None:
+        for m in pat.finditer(text_lower):
+            prefix = text_lower[max(0, m.start() - 6) : m.start()]
+            if not _NEGATION_PREFIX_RE.search(prefix):
+                return True
+    return False
 
 
 def _normalize_domain(raw: Any, fallback: str = "shared") -> str:
@@ -781,6 +808,14 @@ def _infer_latent_motifs(text: str) -> list[str]:
     return found
 
 
+def _structural_motif_profile(node: CogNode) -> set[str]:
+    """把节点的 motifs + title + body 映射到标准结构母题集合（含直接命名的母题键）。"""
+    text = f"{node.title} {node.body} {' '.join(node.motifs)}"
+    profile = set(_infer_latent_motifs(text))
+    profile.update(m.strip() for m in node.motifs if m.strip() in _LATENT_STRUCTURAL_MOTIFS)
+    return profile
+
+
 class SERACognitiveEngine:
     """经过精确数学标定的 SERA v2.1 双极突触扩散与睡眠碰撞引擎。"""
 
@@ -1014,6 +1049,7 @@ class SERACognitiveEngine:
 
             expr, q_tokens = _segment_sera_query(query or "")
             seed: dict[str, float] = defaultdict(float)
+            prior_trace = dict(session.trace)
 
             if expr:
                 rows = self.conn.execute(
@@ -1056,17 +1092,46 @@ class SERACognitiveEngine:
                 if inh_hits > 0 and inh_hits >= hook_hits:
                     direct_inhibit[nid] = 0.55 * (inh_hits - 0.5 * hook_hits)
 
-            if session.trace:
-                is_followup = (
-                    is_resume
-                    or len(q_tokens) <= 7
-                    or any(
-                        w in (query or "")
-                        for w in (
-                            "哪版", "哪个", "第二", "刚才", "继续", "接着", "这两个", "那你", "回到", "后面这", "前面这", "为什么这么"
-                        )
+            # 本轮查询直接种下的节点快照（不含后续跨轮 trace 余温），用于 pursuit 主题相关性门槛
+            direct_seed_scores = {nid: float(val) for nid, val in seed.items() if val > 0.0}
+            q_latent = set(_infer_latent_motifs(query or ""))
+
+            def _pursuit_topic_relevant(node: CogNode) -> bool:
+                """只有与当前查询存在结构母题/母题词面/直接命中节点同母题时才允许唤醒手稿。"""
+                p_latent = _structural_motif_profile(node)
+                if q_latent and p_latent and (q_latent & p_latent):
+                    return True
+                if any(len(m.strip()) >= 2 and has_unnegated_cue(q_lower, m) for m in node.motifs):
+                    return True
+                for ds_id, ds_score in direct_seed_scores.items():
+                    # 只有与查询强相关的 section（非偶然 bigram 弱命中）才能作为母题桥接证据
+                    if ds_score < 1.2:
+                        continue
+                    ds_node = self.nodes.get(ds_id)
+                    if ds_node is None or ds_node.kind != "section":
+                        continue
+                    if p_latent and (_structural_motif_profile(ds_node) & p_latent):
+                        return True
+                return False
+
+            def _pursuit_keep(nid: str, node: CogNode) -> bool:
+                if _pursuit_topic_relevant(node):
+                    return True
+                # 仅允许紧邻的指代式追问承接上一轮真正命中过的手稿，禁止无关话题靠余温空转
+                return bool(is_followup and nid in prior_trace)
+
+            is_followup = (
+                is_resume
+                or len(q_tokens) <= 7
+                or any(
+                    w in (query or "")
+                    for w in (
+                        "哪版", "哪个", "第二", "刚才", "继续", "接着", "这两个", "那你", "回到", "后面这", "前面这", "为什么这么"
                     )
                 )
+            )
+
+            if session.trace:
                 carry_weight = 0.58 if is_followup else 0.16
                 max_curr = max(seed.values(), default=1.0)
                 for tid, tval in session.trace.items():
@@ -1077,6 +1142,15 @@ class SERACognitiveEngine:
                         continue
                     if direct_inhibit.get(tid, 0.0) < 1.0:
                         seed[tid] += carry_weight * max_curr * tval
+
+            # 无关 pursuit 不得参与 max_seed 归一化压制 stance，也不得沿图扩散污染本轮召回
+            for _pid in [
+                k
+                for k in list(seed)
+                if self.nodes.get(k) is not None and self.nodes[k].kind == "pursuit"
+            ]:
+                if not _pursuit_keep(_pid, self.nodes[_pid]):
+                    seed.pop(_pid, None)
 
             if not seed:
                 session.last_injected_lenses = []
@@ -1132,7 +1206,14 @@ class SERACognitiveEngine:
 
             top_trace = sorted(act.items(), key=lambda x: x[1], reverse=True)[:12]
             max_act = top_trace[0][1] if top_trace else 1.0
-            session.trace = {k: round((v / max_act) * (trace_decay + 0.45), 4) for k, v in top_trace}
+            session.trace = {
+                k: round((v / max_act) * (trace_decay + 0.45), 4)
+                for k, v in top_trace
+                if not (
+                    (self.nodes.get(k) is not None and self.nodes[k].kind == "pursuit")
+                    and not _pursuit_keep(k, self.nodes[k])
+                )
+            }
             session.updated_at_ts = time.time()
 
             sections: list[tuple[str, float]] = []
@@ -1154,7 +1235,7 @@ class SERACognitiveEngine:
                     if final_s >= stance_threshold:
                         raw_stances.append((nid, round(final_s, 4)))
                 elif node.kind == "pursuit":
-                    if not work_focus and a_val >= (stance_threshold * 0.72):
+                    if not work_focus and a_val >= (stance_threshold * 0.72) and _pursuit_keep(nid, node):
                         pursuits.append((nid, round(a_val, 4)))
 
             sections.sort(key=lambda x: x[1], reverse=True)
@@ -1262,6 +1343,19 @@ class SERACognitiveEngine:
                 for nid, n in self.nodes.items()
                 if n.kind == "lens" and n.stage == "validated" and n.human_anchors >= 2
             ]
+            latent_map: dict[str, set[str]] = {}
+            bigram_map: dict[str, set[str]] = {}
+            anchor_map: dict[str, set[str]] = {}
+            for lid in validated:
+                nd = self.nodes[lid]
+                latent_map[lid] = _structural_motif_profile(nd)
+                bigram_map[lid] = set(segment_text(f"{nd.title} {nd.body} {' '.join(nd.motifs)}"))
+                anchor_map[lid] = {
+                    str(r).strip()
+                    for r in nd.source_refs
+                    if str(r).strip()
+                    and not any(str(r).strip().lower().startswith(p) for p in _SELF_GENERATED_REF_PREFIXES)
+                }
             adj_cluster: dict[str, set[str]] = defaultdict(set)
             for i in range(len(validated)):
                 u = validated[i]
@@ -1271,6 +1365,21 @@ class SERACognitiveEngine:
                     mv = set(self.nodes[v].motifs)
                     shared_m = len(mu & mv) / max(1, min(len(mu), len(mv))) if (mu and mv) else 0.0
                     motif_sim = math.sqrt(shared_m) if shared_m > 0.0 else 0.0
+                    # LLM 自造 motifs 字面常不重合：叠加标准结构母题交集与正文 CJK bigram 软耦合
+                    lu, lv = latent_map[u], latent_map[v]
+                    if lu and lv and (lu & lv):
+                        shared_l = len(lu & lv) / max(1, min(len(lu), len(lv)))
+                        motif_sim = max(motif_sim, math.sqrt(shared_l))
+                    tu, tv = bigram_map[u], bigram_map[v]
+                    if tu and tv:
+                        jac = len(tu & tv) / max(1, len(tu | tv))
+                        motif_sim = max(motif_sim, math.sqrt(jac))
+                    au, av = anchor_map[u], anchor_map[v]
+                    anchor_sim = (
+                        len(au & av) / max(1, min(len(au), len(av)))
+                        if (au and av and (au & av))
+                        else 0.0
+                    )
                     hebb_w = 0.5 * (
                         self.hebb_adj.get(u, {}).get(v, 0.0) + self.hebb_adj.get(v, {}).get(u, 0.0)
                     )
@@ -1278,7 +1387,7 @@ class SERACognitiveEngine:
                         self.neg_adj.get(u, {}).get(v, 0.0),
                         self.neg_adj.get(v, {}).get(u, 0.0),
                     )
-                    if (0.75 * motif_sim + 0.55 * hebb_w - 0.50 * neg_w) >= min_coupling:
+                    if (0.75 * motif_sim + 0.55 * hebb_w + 0.40 * anchor_sim - 0.50 * neg_w) >= min_coupling:
                         adj_cluster[u].add(v)
                         adj_cluster[v].add(u)
 
@@ -2046,8 +2155,21 @@ def build_crucible_context(
             if n.kind == "section" and not n.node_id.startswith("dist:")
         ]
         sec_nodes.sort(key=lambda x: (x.day_created, x.node_id), reverse=True)
+        # 工作域机制类事实（命中标准结构母题）固定配额：避免被近期日记/创意反差对挤出采样池
+        work_mech_nodes = [
+            n
+            for n in sec_nodes
+            if n.node_id.startswith("sec:")
+            and n.domain == "work"
+            and _infer_latent_motifs(f"{n.title} {n.body}")
+        ]
         recent_ids = [n.node_id for n in sec_nodes[:25]]
         pool_ids = [n.node_id for n in sec_nodes[:160]]
+        for n in work_mech_nodes[:4]:
+            if n.node_id not in recent_ids:
+                recent_ids.append(n.node_id)
+            if n.node_id not in pool_ids:
+                pool_ids.append(n.node_id)
         biso_pairs = eng.sample_bisociation_pairs(recent_ids, pool_ids, top_k=3)
         if biso_pairs:
             b_lines: list[str] = []
@@ -2059,6 +2181,27 @@ def build_crucible_context(
                     f"⊗ [{nv.domain}] {v} ({_clean_single_line(nv.title, 36)}: {_clean_single_line(nv.body, 75)})"
                 )
             blocks.append("<koestler_bisociations>\n" + "\n".join(b_lines) + "\n</koestler_bisociations>")
+
+        # 3b) 工作域机制候选池（固定配额，不被纯日记反差挤出；供提炼正交组合/真实生效路径/幂等边界等机制透镜）
+        covered_corpus = " ".join(
+            f"{ln.title} {ln.body} {' '.join(ln.transfer_hooks)}" for ln in doc.lenses.values()
+        )
+        covered_toks = set(segment_text(covered_corpus)) if covered_corpus else set()
+        mech_lines: list[str] = []
+        for n in work_mech_nodes:
+            sec_toks = set(segment_text(f"{n.title} {n.body}"))
+            if sec_toks and covered_toks and (len(sec_toks & covered_toks) / max(1, len(sec_toks))) >= 0.65:
+                continue
+            motifs_txt = "、".join(_infer_latent_motifs(f"{n.title} {n.body}")[:3])
+            mech_lines.append(
+                f"- {n.node_id} ({_clean_single_line(n.title, 36)}: {_clean_single_line(n.body, 85)}) 结构母题={motifs_txt}"
+            )
+            if len(mech_lines) >= 4:
+                break
+        if mech_lines:
+            blocks.append(
+                "<mechanism_candidates>\n" + "\n".join(mech_lines) + "\n</mechanism_candidates>"
+            )
 
         # 4) 周度已验证透镜连通核结晶候选
         clusters = eng.detect_axiom_clusters(min_lenses=3, min_coupling=0.30)
@@ -2083,7 +2226,8 @@ def build_crucible_context(
 
     guide = (
         "<compiler_protocol>\n"
-        "若上述张力对或异质碰撞确有深层结构同构/边界分裂（牵强则绝不硬凑），可在 operations 中附带可选认知编译操作：\n"
+        "若上述张力对、异质碰撞或工作域机制候选确有深层结构同构/可复用机制/边界分裂（牵强则绝不硬凑），可在 operations 中附带可选认知编译操作：\n"
+        "0. 也可从 <mechanism_candidates> 提炼机制类透镜（如正交组合涌现替代枚举配置表、先查真实生效路径、幂等状态机边界），须引用其中真实出现的事件或笔记。\n"
         "1. lens_upsert: {\"op_type\":\"lens_upsert\",\"lens_key\":\"<域.简短键>\",\"title\":\"<标题>\",\"domain\":\"work|daily|creative|shared\","
         "\"body\":\"惯性陷阱：<默认毛病> → 校准支点：<精确支点(总长<=100字)>\",\"motifs\":[\"<抽象结构母题>\"],"
         "\"transfer_hooks\":[\"<8-16个未来在其他完全不同领域遇到同类结构问题时会说出的日常口语触发词>\"],"

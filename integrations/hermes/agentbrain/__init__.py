@@ -1030,7 +1030,7 @@ class ObsidianBrokerMemoryProvider(MemoryProvider):
                 return ""
 
             stance_section = (
-                f"[INTERNAL_STANCE]（仅指导本轮切入分寸，勿在回复中复述规则字面）\n{stance_block}"
+                f"[INTERNAL_STANCE]（仅指导本轮切入分寸，勿在回复中复述规则字面；自然融进当下口语判断，不要因此写成分点长文或刻意自省）\n{stance_block}"
                 if stance_block
                 else ""
             )

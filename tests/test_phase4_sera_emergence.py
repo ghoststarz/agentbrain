@@ -876,3 +876,185 @@ def test_eig_pursuit_dual_draft_explorer_70_30_and_runner_homeostasis(tmp_path: 
         cognition.run_nightly_homeostasis = orig_homeostasis  # type: ignore[assignment]
 
     assert compute_soul_sha256(cfg) == soul_sha_before
+
+
+# ── 8. Phase 4 体检后定点修复回归（hook 归一化 / pursuit 门槛 / 公理簇 / 熔炉配额） ──
+
+
+def test_transfer_hook_colloquial_normalization_and_negation_guard() -> None:
+    from agentbrain.cognition import has_unnegated_cue
+
+    assert has_unnegated_cue("你帮我拍个板选哪个", "拍板")
+    assert has_unnegated_cue("你帮我拍板选哪个", "拍板")
+    assert has_unnegated_cue("先把这个定下来", "定下来")
+    assert has_unnegated_cue("定了下来就别再改", "定下来")
+    assert not has_unnegated_cue("这个还没定下来", "定下来")
+    assert not has_unnegated_cue("这个还没定下来", "拍板")
+    assert not has_unnegated_cue("他没拍个板就散了", "拍板")
+    assert not has_unnegated_cue("别急着拍个板", "拍板")
+
+
+def test_pursuit_relevance_gate_blocks_unrelated_turns_and_allows_thematic() -> None:
+    eng = SERACognitiveEngine()
+    eng.add_node(
+        CogNode(
+            node_id="sec:短篇小说",
+            kind="section",
+            title="短篇集",
+            domain="creative",
+            body="最近在读一本短篇集，每篇只写一个瞬间，看完总想自己试写两段。",
+        )
+    )
+    eng.add_node(
+        CogNode(
+            node_id="lens:审美.悬停",
+            kind="lens",
+            title="停在临界的几秒",
+            domain="creative",
+            body="惯性陷阱：把吸引力归给结果画面 → 校准支点：抓住起势已起、结果未落地的临界几秒。",
+            motifs=["留白与未落定"],
+            transfer_hooks=["戛然而止", "门把手"],
+            stage="validated",
+            human_anchors=2,
+        )
+    )
+    eng.add_node(
+        CogNode(
+            node_id="pursuit:review-timing",
+            kind="pursuit",
+            title="生发碰壁：草图 ⚡ 定稿获赞：配色二选一",
+            domain="shared",
+            body="我记得小周摊开的两张纸：配色那页食指一落就定了，草图那页笔尖悬着，没能落下。手快的被夸省心，手停的那个连问号都还没落地。",
+            motifs=["探索与决断分寸"],
+            transfer_hooks=["短篇", "两个结局", "拍板"],
+            stage="validated",
+            human_anchors=2,
+        )
+    )
+    eng.add_structural_edge("lens:审美.悬停", "pursuit:review-timing", 0.85)
+
+    # 1) 炼金配表：旧行为靠 body bigram「开的」误命中硬塞 82 字手稿 → 必须不触发
+    r_alchemy = eng.recall_with_trace(
+        "新开的炼金系统要是给几百种药水每种都单独写一套死配表肯定得累死，你觉得底层该怎么偷懒？",
+        SessionCognitiveState(),
+    )
+    assert r_alchemy["pursuits"] == []
+    assert r_alchemy["pursuit_block"] == ""
+
+    # 2) 普通短篇结局讨论：字面 hook「短篇」命中但结构母题不重合 → 不触发，且不影响 stance 命中
+    r_story = eng.recall_with_trace(
+        "我这篇短篇小说写了两个结局：一个是主角把信烧掉推门走出；另一个是门把手压到一半，全篇戛然而止。你帮我选哪个？",
+        SessionCognitiveState(),
+    )
+    assert "pursuit:review-timing" not in {k for k, _ in r_story["pursuits"]}
+    assert "lens:审美.悬停" in {k for k, _ in r_story["stances"]}
+
+    # 3) 主题贴近（定稿/拍板）→ 正常触发
+    r_related = eng.recall_with_trace(
+        "两版已经定稿了，别再绕，直接拍板选一个",
+        SessionCognitiveState(),
+    )
+    assert "pursuit:review-timing" in {k for k, _ in r_related["pursuits"]}
+    assert r_related["pursuit_block"]
+
+
+def test_detect_axiom_clusters_synonymous_llm_motifs() -> None:
+    eng = SERACognitiveEngine()
+    specs = [
+        (
+            "lens:a",
+            "临界瞬间里的停住",
+            "惯性陷阱：把吸引力给结果画面 → 校准支点：停在起势已起、尚未落定的临界几秒，留白让人自己补。",
+            ["临界瞬间"],
+        ),
+        (
+            "lens:b",
+            "未落地悬停",
+            "惯性陷阱：把吸引力归给空旷安静 → 校准支点：抓住起势已起、结果未落地的悬停临界，留白半步。",
+            ["未落地悬停"],
+        ),
+        (
+            "lens:c",
+            "留白停顿",
+            "惯性陷阱：把结尾写满说透 → 校准支点：停在临界悬停的留白里，等观众自己接后半步。",
+            ["留白停顿"],
+        ),
+    ]
+    for lid, title, body, motifs in specs:
+        eng.add_node(
+            CogNode(
+                node_id=lid,
+                kind="lens",
+                title=title,
+                domain="creative",
+                body=body,
+                motifs=motifs,
+                stage="validated",
+                human_anchors=2,
+            )
+        )
+    eng.add_node(
+        CogNode(
+            node_id="lens:hyp",
+            kind="lens",
+            title="自激猜想",
+            domain="creative",
+            body="完全自造的假透镜",
+            motifs=["临界瞬间"],
+            stage="hypothesis",
+            human_anchors=0,
+        )
+    )
+    clusters = eng.detect_axiom_clusters(min_lenses=3, min_coupling=0.30)
+    assert len(clusters) >= 1
+    flat = {lid for comp in clusters for lid in comp}
+    assert {"lens:a", "lens:b", "lens:c"} <= flat
+    assert "lens:hyp" not in flat
+
+
+def test_detect_axiom_clusters_anchor_and_bigram_bridge() -> None:
+    eng = SERACognitiveEngine()
+    rows = [
+        (
+            "lens:x",
+            "惯性陷阱：把吸引力给结果画面 → 校准支点：停在起势已起、尚未落定的临界几秒。",
+            ["临界悬停感"],
+            ["diary:2026-12-14:4", "sec:分镜"],
+        ),
+        (
+            "lens:y",
+            "惯性陷阱：按条目穷举独立死配置 → 校准支点：拆出正交原子属性让规则自然涌现组合。",
+            ["正交组合涌现"],
+            ["sec:分镜"],
+        ),
+        (
+            "lens:z",
+            "惯性陷阱：对刚起笔草图按终稿标准挑刺 → 校准支点：探索期先问清路数只保生发。",
+            ["探索与决断分寸"],
+            ["sec:分镜"],
+        ),
+    ]
+    for lid, body, motif, refs in rows:
+        eng.add_node(
+            CogNode(
+                node_id=lid,
+                kind="lens",
+                title="桥接透镜",
+                domain="shared",
+                body=body,
+                motifs=motif,
+                stage="validated",
+                human_anchors=2,
+                source_refs=refs,
+            )
+        )
+    clusters = eng.detect_axiom_clusters(min_lenses=3, min_coupling=0.30)
+    assert any({"lens:x", "lens:y", "lens:z"} <= set(comp) for comp in clusters)
+
+
+def test_crucible_quota_includes_work_mechanism_candidates(tmp_path: Path) -> None:
+    cfg = _make_p4_config(tmp_path)
+    _seed_rich_cognition_and_episodes(cfg)
+    xml = build_crucible_context(cfg, is_nightly=True)
+    assert "<mechanism_candidates>" in xml
+    assert "乡兴之路融卡机制" in xml

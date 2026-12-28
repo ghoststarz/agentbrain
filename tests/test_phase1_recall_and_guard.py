@@ -605,7 +605,7 @@ def test_cognition_hook_and_hermes_prefetch_rendering(
     assert "- FACT-02-日常 › 摄影 — 拍星轨用银色快门线，放在帆布袋里。" in out
     assert "[RECALLED_MOMENTS]" in out
     assert "- [记于 2026-12-25 · 事发 12-22] 他说银色快门线借给了小陈。" in out
-    assert "[INTERNAL_STANCE]（仅指导本轮切入分寸，勿在回复中复述规则字面）" in out
+    assert "[INTERNAL_STANCE]（仅指导本轮切入分寸，勿在回复中复述规则字面；自然融进当下口语判断，不要因此写成分点长文或刻意自省）" in out
     assert "停在门把手压下一半的临界瞬间" in out
     assert "[PURSUIT_WHISPER]（我后台真实落盘的手稿线索）" in out
     assert "v2_applied.md" in out
