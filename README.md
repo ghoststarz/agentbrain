@@ -18,13 +18,18 @@ Hermes、Codex、Antigravity 这类 CLI/agent 各自只有自己那份会话记�
 |---|---|---|
 | **跨端同一份记忆** | Hermes、Codex、Antigravity CLI 读同一份 vault。换端不断片，同一件事不会留下两份互相矛盾的结论。 | `GET /v1/boot`、`/v1/search` |
 | **自动整理，不用手记** | 每 **5 轮真人对话** 增量复盘一次，每晚 **22:30** 再补一次夜间复盘：把事实、决定、坑、进展写成笔记，写成日记，顺手更新状态页。模型可拒绝（没有可记的就空跑）。 | `proactive.py` / `proactive_worker.py` |
-| **公私两本日记，可按年/月归档** | 公账写协作与日常（60–220 字），私账写情绪与漫游念头（40–180 字），每天至少各一条；目录可开 `2026/11/2026-11-29.md`；日记**永不进检索**，只能经受门控的 `diary_read` 取。 | `30_Diary/`、`POST /v1/diary` |
+| **公私两本日记，可按年/月归档** | 公账写协作与日常（60–220 字），私账写情绪与漫游念头（40–180 字），每天至少各一条；目录可开 `2026/11/2026-11-29.md`；日记目录**不进主检索索引**，情景回忆走独立路径（见下）。 | `30_Diary/`、`POST /v1/diary` |
 | **状态页：一个 agent 的"生活"** | `Entities/STATE.md` 五节——现在、这几天、我的空间、想添的东西、攒着的念头，由复盘维护；写作要求是"只改变化的那一两句，别推倒重写"。 | `Entities/STATE.md` |
+| **认知真源 COGNITION.md** | `Entities/COGNITION.md` 分三节受管维护：核心支点（Axioms）/ 认知透镜（Lenses）/ 未决张力（Open Tensions），可在 Obsidian 里直接读改；引擎只做结构化操作投影，不覆盖人格。 | `Entities/COGNITION.md`、`cognition.py` |
 | **交换盒 BOX** | `Entities/BOX.md` 三节：**收件**（用户放东西给 agent，收到打勾并写"放在哪了"）、**发件**（agent 留给用户的字条/念头/屋里物件的描写）、**保险柜**（agent 只写给自己，进索引与复盘都排除）。收件/发件用 Obsidian 勾选框标已读，每条带日期。 | `Entities/BOX.md` |
 | **记忆不会越长越乱** | 事实收成少数几本"大类页"，写入靠 `section_key` 槽位就地替换；夜间小节体检用模型裁决同义小节并合并（旧的降级留痕，不硬删）；`entity` 页是白名单，复盘不许随便开新页。 | `proactive_apply.py`、`section_audit.py` |
 | **中文检索可解释** | CJK 重叠二元组 + 标题/编号加权 + 触发键（笔记自己声明"听到什么话该想起我"），命中带证据分与弱证据标记；闲聊不会灌进一堆无关记忆。 | `retrieve.py`、`POST /v1/search` |
-| **边界是机制，不是自觉** | 日记、归档、`BOX.md` 在**扫描阶段**就被排除——"能进检索"等于"能进上下文"，所以宁可不让它进；人格只放指针，不复制进 vault；每次调用有审计。 | `index.py`、`audit/` |
+| **边界是机制，不是自觉** | 日记、归档、`BOX.md` 在主记忆**扫描阶段**就被排除——"能进检索"等于"能进上下文"，所以宁可不让它进（情景日记另走受 `focus_guard` 门控的独立表）；人格只放指针，不复制进 vault；每次调用有审计。 | `index.py`、`focus_guard.py`、`audit/` |
 | **提示词可手改** | 复盘提示词是 `prompt_assets/*.md`，按 mtime 热读——改完下一轮就生效，不用重启。 | `agentbrain/prompt_assets/` |
+| **双轨情景记忆** | 日记除原始 Markdown 外按「条」建独立索引 `diary_entries` / `diary_fts`；`focus_guard` 用 0-LLM 规则判断当前轮像不像生活/情绪场景，工作专注时对日记与创作记忆物理断路；命中时以 2–5 条 `[RECALLED_MOMENTS]` 注入。 | `diary.py`、`focus_guard.py`、`POST /v1/diary/search` |
+| **认知透镜与 SERA 涌现引擎** | `Entities/COGNITION.md` 是认知真源：慢脑在夜间「睡眠熔炉」把真实日记/工作事实编译成认知透镜、未决张力与公理（LLM 只产结构化操作，引擎校验投影）；快脑在清醒期用 0-LLM 稀疏图扩散做跨领域迁移，按需注入 `[INTERNAL_STANCE]`（≤220 字、≤2 条）与 `[PURSUIT_WHISPER]`（≤100 字）。 | `cognition.py`、`pursuits.py`、`Entities/COGNITION.md` |
+| **多模态记忆 40_Media** | 精选图片/短视频/音频外置存进 `40_Media/YYYY/MM/`，生成可检索卡片进隔离索引 `media_assets` / `media_fts`；压缩转码、月度配额与 `media_save` / `media_search` / `media_delete` 走 broker。 | `media.py`、`POST /v1/media/*` |
+| **自主行动的念头供给侧** | `impulse` 念头池把跨端动态、漫游见闻、长周期线索静默策展成候选卡，按动机打分/冷却/反馈权重供给前台主动开口；探索器按 70/30 配额巡视 pursuit 与 serendipity 信息源。 | `impulse.py`、`explorer.py`、`POST /v1/impulse/*` |
 
 ### 一天是怎么过的（示例）
 
@@ -53,16 +58,17 @@ Hermes、Codex、Antigravity 这类 CLI/agent 各自只有自己那份会话记�
 | 真源与索引分离 | Vault 里只有 Markdown。索引库、版本戳、审计、锁、日志全在运行时目录（`AGENTBRAIN_HOME`，否则 Windows 的 `%LOCALAPPDATA%/agentbrain`，否则 POSIX 的 `${XDG_DATA_HOME:-~/.local/share}/agentbrain`），随时可删可重建，不进 vault、不进 git。 |
 | broker 是唯一中枢 | 各端不直接读写 vault 的索引结构，只走 HTTP / MCP。谁能读什么、注入多少预算，只在 broker 一处定义。 |
 | 中文用重叠二元组 | 不依赖 jieba 和外部词典：任意连续二字词（"幂等""幂等设计"）都确定性成词，没有版本漂移与冷加载开销。 |
-| 索引层排除，而不是接口层门控 | "能进检索"就等于"能进上下文"。日记、归档与 `BOX.md`（含私密「保险柜」段）在扫描阶段就被排除，不靠下游接口自觉。 |
+| 索引层排除，而不是接口层门控 | "能进检索"就等于"能进上下文"。日记、归档与 `BOX.md`（含私密「保险柜」段）在主记忆扫描阶段就被排除，不靠下游接口自觉；情景日记另走 `focus_guard` 门控的独立 `diary_entries` 表。 |
 | 按端预算渲染 | 同一份记忆渲成 `boot` / `delta` / `prefetch` 三种块，每段有硬顶字数，超了先裁剪再注入。 |
 | 事实层收口成大类页 | `Facts/` 只留工作 / 日常 / 创意等少数几本，写入靠 `section_key` 在页内增删，细节下沉 ADR 与项目页——否则同一件事会在三个文件里各写一份。 |
+| 人格与记忆解耦 | 宿主 `SOUL.md` 只以指针读取（SHA-256 只读锁防改写）；名字、自称、用户名标签、认知文件名与实体白名单放在 `profiles/<profile>/persona.yaml`，代码与提示词不写死具体人名，同一套引擎可服务不同人格。 |
 
 ## 架构走一遍
 
 1. **接入层**：`server.py` 起标准库 HTTP 服务（默认 `127.0.0.1:18765`，只绑本地），`mcp_server.py` 起 MCP stdio 服务给 Codex / Antigravity 用；`agy_rules.py` 是第三条通道——把身份与热记忆渲染进 `~/.gemini/GEMINI.md`（路径可用 `broker.yaml` 的 `agy_rules_path` 覆盖，且只有 `role: primary` 才写），因为 agy 每次会话都会读这个文件。渲染的身份块含**自我陈述 + 特质 + 语气 + 外观**（不是只有特质清单），并把「运行于 X 框架」按端改写。该文件在服务启动时刷一次，之后**任一写操作（`memory_write` / `handoff_upsert` / `diary_append`）改变 revision 就立即重渲染**（文件级 diff，变了才写），所以 agy 下次开会话拿到的是最新热记忆，而不是上个阶段的快照。
 2. **鉴权**：`tokens.json` 只存 token 的 sha256，`Bearer` → `client_id` → `memory.yaml` 里的 `domain` 与 `can_casual`。私账读取额外受 `diary.gate` 约束。
-3. **服务层** `BrokerService`：`boot` / `delta` / `search` / `read` / `write` / `handoff` / `diary` 七个动作，写入走"原子替换 + 重新索引"。
-4. **内核**：`parse.py` 解析 frontmatter 与 `[[wikilink]]`（含类型化关系），`segment.py` 做 CJK 重叠二元组，`index.py` 维护 FTS5 增量索引与事实键收敛，`retrieve.py` 做证据打分 + 1 跳图谱扩散 + 预算裁剪，`render.py` 负责三段渲染。
+3. **服务层** `BrokerService`：除 `boot` / `delta` / `search` / `read` / `write` / `handoff` / `diary` 外，还提供 `diary/search`、`persona/context`、`media/*`、`impulse/*`、`rhythm` 等动作；写入走"原子替换 + 重新索引"，并在 revision 变化时刷新 agy 规则文件。
+4. **内核**：`parse.py` 解析 frontmatter 与 `[[wikilink]]`（含类型化关系），`segment.py` 做 CJK 重叠二元组，`index.py` 维护 FTS5 增量索引与事实键收敛，`retrieve.py` 做证据打分 + 1 跳图谱扩散 + 预算裁剪，`render.py` 负责三段渲染；`cognition.py` 构建 SERA 认知图谱并在清醒/睡眠两侧运行 0-LLM 召回与编译操作投影，`focus_guard.py` 判定情景记忆门控，`media.py` 处理多模态收藏。
 
 ## 快速开始
 
@@ -123,13 +129,18 @@ python -m agentbrain sync-agy                              # 重渲染 ~/.gemini
 | POST | `/v1/write` | 原子写入笔记并重新索引 |
 | POST | `/v1/handoff` | 读/写结构化接力卡 |
 | POST | `/v1/diary` | 公账/私账日记追加与读取（目录按 `diary.layout` 展开为 `<ledger>/<年>/<月>/<日期>.md`） |
+| POST | `/v1/diary/search` | 按条检索公/私账日记（供 `diary_search` 与情景召回兜底） |
+| GET/POST | `/v1/persona/context` | 跨端人格上下文渲染（按端预算裁剪） |
+| POST | `/v1/media/save` · `/v1/media/search` · `/v1/media/delete` · GET `/v1/media/stats` | 精选多模态收藏的保存、检索、删除与统计 |
+| GET/POST | `/v1/impulse/pool` · `/v1/impulse/curate` · `/v1/impulse/explore` · `/v1/impulse/next` · `/v1/impulse/sent` · `/v1/impulse/feedback` · `/v1/impulse/thread` | 自主行动念头池的池底/后台策展/信息源探索/取卡/回写与反馈闭环 |
+| GET | `/v1/rhythm` | 动态作息画像（置信度 + 建议免打扰窗口） |
 | POST | `/v1/note` | 记忆工具用的整篇读取（白名单只放 `20_LongTerm/` 与 `10_Working/`） |
 | POST | `/v1/review/status` · `/v1/review/tick` · `/v1/review/cli-event` | 主动整理的状态、手动 tick、CLI 参考事件投递 |
 | POST | `/v1/review/events` · `/v1/review/receipts/ack` · `/v1/notices/ack` | 事件入库、评审回执与同步冲突回执确认 |
 
 ## MCP 工具
 
-`memory_boot`、`memory_delta`、`memory_search`、`memory_read`、`memory_write`、`memory_status`、`handoff_read`、`handoff_upsert`、`diary_append`、`diary_read`。
+`memory_boot`、`memory_delta`、`memory_search`、`memory_read`、`memory_write`、`memory_status`、`handoff_read`、`handoff_upsert`、`diary_append`、`diary_read`、`diary_search`、`media_save`、`media_search`、`media_delete`。
 
 ## 当作第三方 agent 的记忆后端
 
@@ -138,7 +149,7 @@ python -m agentbrain sync-agy                              # 重渲染 ~/.gemini
 | 你的东西 | 接法 | 你要写的代码 |
 |---|---|---|
 | 自研 agent / 脚本 | `POST /v1/boot` 拿启动块（人格摘要+协议+热记忆，按预算裁剪）→ 每轮 `POST /v1/search` 拿召回 → 结束时 `POST /v1/write` 或 `POST /v1/diary` 回写 | 一个 HTTP 客户端，几十行 |
-| 支持 MCP 的客户端（Claude Desktop、Cursor、Cherry Studio…） | `python -m agentbrain mcp-stdio` 当 MCP server，暴露 10 个记忆工具 | 配置里加一行 |
+| 支持 MCP 的客户端（Claude Desktop、Cursor、Cherry Studio…） | `python -m agentbrain mcp-stdio` 当 MCP server，暴露 14 个记忆/日记/多模态工具 | 配置里加一行 |
 | IDE 插件 / VSCode 扩展 | 同 HTTP；`/v1/read` 读指定标题块，`/v1/write` 原子写 | 直接用 |
 | 桌面宠物 / QQ·微信 bot / 语音助手 | 每轮 `search` + 需要时 `write`；日记与私有状态可以走 `diary` 接口并开门控 | 同上 |
 | LangChain / LlamaIndex / 自己的 RAG | 把 `POST /v1/search` 包成 retriever：输入 query，输出带 `path` 与 `score` 的文档片段 | 一个 adapter 类 |
@@ -154,7 +165,7 @@ python -m agentbrain sync-agy                              # 重渲染 ~/.gemini
 
 MCP 是"agent 主动来查"的通道，Hermes 需要的是"每轮自动送过去"。这两种语义不一样，所以仓库里另带一份 Hermes 插件：[`integrations/hermes/agentbrain/`](integrations/hermes/agentbrain/)——单文件、无第三方依赖的 `MemoryProvider` 实现：
 
-- `prefetch` 在每次用户输入前打 `POST /v1/search`，命中注入成 `[MEMORY_PREFETCH]` 块（1200 字硬顶，revision 变了多带一行 delta）；仅当后台记忆整理任务完成时，在下一轮注入一次性 `[PREVIOUS_REVIEW_RESULT]` 完成回执并立即 ack，其余轮次保持静默；
+- `prefetch` 在每次用户输入前打 `POST /v1/search`，按预算注入 `[MEMORY_INDEX]` 命中与 `[RECALLED_MOMENTS]` 情景回忆；SERA 命中时附 `[INTERNAL_STANCE]`（≤220 字、≤2 条）与 `[PURSUIT_WHISPER]`（≤100 字、至多 1 条）；`focused_work` 轮次物理屏蔽日记/创作/手稿；仅当后台记忆整理任务完成时，注入一次性 `[PREVIOUS_REVIEW_RESULT]` 完成回执并立即 ack，其余轮次保持静默；
 - `system_prompt_block` 给出静态协议，这是每轮都在上下文里的那一层；
 - `on_pre_compress` 在上下文压缩前把当前任务 upsert 成 `handoff` 槽位，压缩后不丢线；
 - `get_tool_schemas` 返回空——不往会话里塞额外工具面；
@@ -171,12 +182,24 @@ MCP 是"agent 主动来查"的通道，Hermes 需要的是"每轮自动送过去
 - **第 0 段 常驻**：人格摘要 + 跨端仲裁协议 + `HOT.md` 热记忆，每轮必带，固定预算。
 - **第 1 段 触发**：笔记 frontmatter 自带的 `keys` / `keys2` 命中即注入——精确、可解释、不吃 FTS。
 - **第 2 段 检索**：FTS5 + CJK 二元组 + 标题加权兜底，命中带 `weak_evidence` 标记。
+- **第 3 段 认知叠加（SERA overlay）**：`[RECALLED_MOMENTS]` 情景日记条（受 `focus_guard` 门控）、`[INTERNAL_STANCE]` 认知透镜（≤220 字、≤2 条）与 `[PURSUIT_WHISPER]` 后台手稿线索（≤100 字、至多 1 条）；与第 2 段共用注入预算，`focused_work` 时整段硬断路。
 
 打分组成：token IDF 稀有度 × 标题/键权重 × 时效衰减（半衰期默认 30 天）× 作废惩罚（`superseded_penalty`），低于 `min_evidence` 的命中不会伪装成强证据，客户端可以选择整段不注入。
 
+## 认知层：SERA v2.1 涌现引擎（Phase 4）
+
+`Entities/COGNITION.md`（可在 Obsidian 里直接读改）是认知真源，分三节受管维护：**核心支点（Axioms）/ 认知透镜（Lenses）/ 未决张力（Open Tensions）**。
+
+- **快脑（清醒期，0 LLM 调用）**：把笔记小节、日记条、漫游记录、透镜/公理与研习手稿装配成稀疏双极图，查询词面种子 + `transfer_hooks` 匹配 + 会话短时程余温 + 4 步 signed PPR（赢家通吃侧向抑制）+ `Beta(2+S,1+F)` 可靠性加权。`transfer_hooks` 匹配带 6 字窗口否定前缀守卫（「还没想好定稿」不触发），并对 2–4 字中文 cue 支持轻度口语夹字（「拍板」↔「拍个板」、「定下来」↔「定了下来」，否定前缀始终映射回原句拦截「没拍个板」）。
+- **慢脑（夜间睡眠熔炉，LLM 只提案）**：`build_crucible_context` 0-Token 组装 `<cognitive_crucible>`——未决张力、预测误差 δ 对、情境反差分裂候选、Koestler 异质碰撞 `B(A,B)`、工作域机制事实固定配额 `<mechanism_candidates>`（如「正交组合涌现」「先查真实生效路径」「幂等/状态机边界」不被纯日记反差挤出）与已验证透镜连通核候选；模型只能输出 `lens_upsert` / `lens_split` / `tension_capture` / `axiom_crystallize` 四类操作，由引擎校验投影。
+- **防幻觉与防自激铁壁**：`SOUL.md` 以 SHA-256 只读锁防改写；`validated` 至少需要两条真实人类锚点（自生成／hypothesis 永不晋升）；支撑事实撤回时级联标记 `needs_recheck`；Oja 自限赫布权重每夜 `0.96` 衰减并裁剪弱边，超期未获双真人锚点的假设自动退役。
+- **公理连通核检测**：仅在 `validated` 且 `human_anchors >= 2` 的透镜子图上聚类；耦合度叠加 LLM 自造 motifs 字面交集、`_LATENT_STRUCTURAL_MOTIFS` 标准结构母题交集、motifs+标题+正文 CJK bigram 软耦合与同源真人锚点耦合，再扣互斥透镜侧向抑制——避免近义但不同字面的 motifs 让公理核返空。
+- **pursuit 手稿相关性门槛**：`PURSUIT_WHISPER` 只在当前查询与 pursuit 存在结构母题／母题词面／强相关 section 同母题命中，或紧邻指代式追问承接上一轮真正命中过的手稿时才允许唤醒；无关 pursuit 不参与 `max_seed` 归一化（不再压制 stance），也不得沿图扩散污染本轮召回。
+- **工作防火墙**：`focused_work` 轮次物理屏蔽 daily/creative 透镜、日记、手稿与跨域扩散；注入硬顶不变：`stance_block <= 220` 字（至多 2 条透镜）、`pursuit_block <= 100` 字（至多 1 条）。
+
 ## 三条安全边界
 
-1. **索引层排除**：`30_Diary`（只写不读的账本，唯一读取路径是受 gate 控制的 `diary_read`）、`90_Archive` 与 `50_Inbox/new`（已下线功能的遗留安全护栏）在扫描阶段硬排除。
+1. **索引层排除（主记忆）**：`30_Diary`（不进主 chunks 索引；独立日记表只由 `focus_guard` 门控的情景召回与 `diary_read` / `diary_search` 访问）、`90_Archive` 与 `50_Inbox/new`（已下线功能的遗留安全护栏）在扫描阶段硬排除；`BOX.md` 整篇不进索引，保险柜段不进检索也不进复盘。
 2. **鉴权**：`tokens.json` 只存哈希，映射到 `client_id` 后按 `memory.yaml` 的 `domain` / `can_casual` 判权。
 3. **审计**：每次调用记 `client / tool / scope / allowed / digest`，落在运行时的 `audit/` 目录下。
 
@@ -205,6 +228,18 @@ agentbrain/            内核与服务
 ├── proactive_worker.py    后台评审分段、模型路由与提示词组装（含 `<box>` / `<my_state>` 注入）
 ├── proactive_apply.py     受限操作校验与原子投影写入（含 entity 白名单、summary 保护）
 ├── section_audit.py       夜间小节体检（粗筛 → 模型裁决 → 应用）
+├── cognition.py           SERA 认知图谱、清醒期稀疏召回叠加、睡眠熔炉与操作投影（含公理连通核、防幻觉铁壁）
+├── pursuits.py            受控微对照研习手稿（EIG 排序、双版本草稿、`PURSUIT_WHISPER` 来源）
+├── impulse.py             自主行动念头池 + 后台静默策展 + 动机评分与反馈闭环
+├── impulse_ferment.py     念头发酵 / 长周期线索
+├── explorer.py            信息源探索器（70/30 pursuit / serendipity 配额与每日上限）
+├── rhythm.py              动态作息画像（建议免打扰窗口）
+├── focus_guard.py         情景记忆门控（工作/生活句判定与 diary 决策）
+├── media.py               40_Media 多模态收藏（压缩转码、隔离索引、配额）
+├── prompt_lib.py          人格/提示词动态加载（零硬编码人格字段）
+├── lifelog.py             LifeLog 句级 diff 与日记包含率去重
+├── archive.py             小节归档与冷归档
+├── links.py               wikilink 审计、改名级联与受管小节合并
 ├── conflicts.py       双机同步的确定性冲突裁决
 ├── proactive_runner.py    单写者耐久租约后台循环
 ├── integrations/      随包发布的桥接脚本（hermes_review_bridge.py）
@@ -222,21 +257,23 @@ vault 侧约定（`<vault_root>/profiles/<profile>/`）：
 
 ```
 memory.yaml            记忆域策略（含 diary.layout: flat | year_month）
+persona.yaml           人格字段（agent_name / self_pronoun / 用户名标签 / 认知文件名与实体白名单）
 00_Identity/           USER.md 用户画像、RULES.md 跨端仲裁协议
-10_Working/            HOT.md 热记忆（硬顶字数）、.state/handoff.json 接力卡
-20_LongTerm/           Projects / Decisions / Facts（大类页） / Entities（STATE.md 状态页、BOX.md 交换盒） / MOC
-30_Diary/              Public 公账、Private 私账（不进索引；year_month 布局为 2026/11/2026-11-29.md）
+10_Working/            HOT.md 热记忆（硬顶字数）、EXPLORE_LOG.md 漫游见闻、Activities/ 研习手稿、.state/handoff.json 接力卡
+20_LongTerm/           Projects / Decisions / Facts（大类页） / Entities（STATE.md 状态页、BOX.md 交换盒、COGNITION.md 认知真源） / MOC
+30_Diary/              Public 公账、Private 私账（不进主索引；情景回忆走独立 diary_entries 索引与 focus_guard 门控；year_month 布局为 2026/11/2026-11-29.md）
+40_Media/              精选多模态记忆卡片（YYYY/MM/，隔离索引，不进主检索）
 ```
 
 ## 测试
 
 ```bash
 pip install -e ".[dev]"
-pytest -q                                                                 # 242 passed, 9 skipped（插件测试默认跳过）
+pytest -q                                                                 # 496 passed, 9 skipped（插件测试默认跳过）
 AGENTBRAIN_PLUGIN_PATH=integrations/hermes/agentbrain/__init__.py pytest -q  # 插件侧用例一并跑
 ```
 
-跳过的是 Hermes 插件侧需要宿主环境的用例。其中一组是隔离性回归：日记写入后检索 0 命中、启动块不含日记、`reindex` 后笔记数不因日记增长；另有 `BOX.md` 不进索引、保险柜段逐字不变、`entity` 页拒绝新建等护栏。
+跳过的是 Hermes 插件侧需要宿主环境的用例。隔离与安全回归覆盖：日记不进主检索 / 不进 boot、`reindex` 后笔记数不因日记增长；`BOX.md` 不进索引、保险柜段逐字不变、`entity` 页拒绝新建；SERA 认知层的 `SOUL.md` 只读锁、真人锚点防幻觉铁壁、3000 节点 `<5 ms` 延迟与预算硬顶、工作防火墙、`transfer_hooks` 否定前缀与口语夹字归一化、pursuit 主题相关性门槛、公理连通核检测等。
 
 ## 主动记忆整理（Proactive Review，默认关闭）
 
@@ -244,8 +281,8 @@ AGENTBRAIN_PLUGIN_PATH=integrations/hermes/agentbrain/__init__.py pytest -q  # �
 
 - **默认复用 Hermes 框架路由**：通过随包发布的隔离桥接脚本（[`agentbrain/integrations/hermes_review_bridge.py`](agentbrain/integrations/hermes_review_bridge.py)）发现 Hermes 受管 Python（`installs/*/facts.json`），以 `HERMES_DISABLE_LAZY_INSTALLS=1`、无工具、纯结构化 JSON 模式调用 `agent.auxiliary_client.call_llm(task="background_review", ...)`，复用 `auxiliary.background_review` 或主 profile 模型与框架鉴权，无需额外配置端点或密钥（也保留可选 `model_backend: "openai_compatible"` 向后兼容）。
 - **多源基线采集**：支持 Hermes `agentbrain` 插件持久化 outbox、可选 `agy` IDE `transcript.jsonl` 增量扫描（首次默认从 EOF 建立基线，不追溯历史），以及 `review-cli-event`。
-- **受限安全投影**：允许 `longterm_upsert` / `project_update` / `hot_update` / `handoff_upsert` / `diary_append` / `box_send` / `box_receive`；其中 `entity` 页默认关闭（`Entities/` 是白名单，只有 `Lily.md` 与 `STATE.md`，校验层直接拒绝新建），`state` 只写 `Entities/STATE.md` 的五个槽位（现在 / 这几天 / 空间 / 想添 / 念头）。禁止修改 `SOUL.md` / `USER.md` / `RULES.md` 与配置文件，并发冲突由 `expected_hash` 拦截，详情见 [`docs/proactive-stage2-handoff.md`](docs/proactive-stage2-handoff.md)。
-- **状态页与交换盒**：`Entities/STATE.md` 是 Lily 自己的生活状态（复盘五节），`Entities/BOX.md` 是与用户交换小东西的盒子（收件 / 发件 / 保险柜）——每次复盘把未读收件做成 `<box>` 注入、把三节生活描写做成 `<my_state>` 注入；整篇不进索引，保险柜既不进检索也不进复盘。
+- **受限安全投影**：允许 `longterm_upsert` / `project_update` / `hot_update` / `handoff_upsert` / `diary_append` / `box_send` / `box_receive`，以及 SERA 认知编译操作 `lens_upsert` / `lens_split` / `tension_capture` / `axiom_crystallize`；其中 `entity` 页默认关闭（`Entities/` 是白名单，如 `STATE.md` / `BOX.md` / `COGNITION.md`，校验层直接拒绝新建），`state` 只写 `Entities/STATE.md` 的五个槽位（现在 / 这几天 / 空间 / 想添 / 念头）。禁止修改 `SOUL.md` / `USER.md` / `RULES.md` 与配置文件，并发冲突由 `expected_hash` 拦截，详情见 [`docs/proactive-stage2-handoff.md`](docs/proactive-stage2-handoff.md)。
+- **状态页与交换盒**：`Entities/STATE.md` 是 agent 自己的生活状态（复盘五节），`Entities/BOX.md` 是与用户交换小东西的盒子（收件 / 发件 / 保险柜）——每次复盘把未读收件做成 `<box>` 注入、把三节生活描写做成 `<my_state>` 注入；整篇不进索引，保险柜既不进检索也不进复盘。
 - **提示词外置为 Markdown**：所有可调提示词放在 [`agentbrain/prompt_assets/`](agentbrain/prompt_assets/)，代码按 mtime 热读取——改完**不必重启** broker，下一次复盘就生效：
 
   | 文件 | 作用 |
@@ -264,7 +301,8 @@ AGENTBRAIN_PLUGIN_PATH=integrations/hermes/agentbrain/__init__.py pytest -q  # �
 - Windows 优先：文件锁走 `msvcrt`，脚本是计划任务；POSIX 分支有实现但未实测。
 - 单人单 vault：两端都在写时靠确定性裁决兜底，`HOT.md` / `handoff.json` 仍可能「内容都在但语义打架」。私账与 `BOX.md` 保险柜段会以明文同步到第二台设备。
 - `integrations/hermes/agentbrain/` 只依赖 HTTP 契约，不 import broker 的包；契约变了必须两边一起改，这是唯一的耦合点。本机是通过目录联接（junction）把 profile 的 plugins 目录指到这里的，删掉仓库那份插件就会一起消失。
-- 已完成真实 Hermes 框架模型桥接调用，并在本机启用采集、5 轮与夜间复盘；复盘写入的真实质量仍在持续调。
+- 已完成真实 Hermes 框架模型桥接调用，并在本机启用采集、5 轮与夜间复盘；复盘写入与认知编译的真实质量仍在持续调。
+- 认知层（SERA）的小样本自评 A/B 只能算体检、不能算涌现验收；`PURSUIT_WHISPER`／`INTERNAL_STANCE` 的价值仍要靠长期真实对话里的人工反馈来校准。
 
 ## 跨机同步（双端自治）
 
